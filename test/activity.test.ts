@@ -1,0 +1,233 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { collectActivity, parseTranscriptActivity } from "../src/activity";
+
+function line(obj: Record<string, unknown>): string {
+  return JSON.stringify(obj);
+}
+
+test("parseTranscriptActivity detects running tools, completed counts, skills, mcps, and steps", () => {
+  const transcript = [
+    line({ step_index: 0, type: "USER_INPUT", content: "<USER_REQUEST>hi</USER_REQUEST>" }),
+    line({
+      step_index: 1,
+      type: "PLANNER_RESPONSE",
+      tool_calls: [
+        { name: "read_file", args: { Path: '"/Users/me/.gemini/skills/commit/SKILL.md"' } },
+        { name: "read_file", args: { Path: '"/Users/me/proj/src/index.ts"' } },
+        { name: "mcp__memory__search_nodes", args: { query: '"foo"' } },
+        {
+          name: "update_steps",
+          args: {
+            steps: JSON.stringify([
+              { title: "Read code", status: "done" },
+              { title: "Write patch", status: "in_progress" },
+              { title: "Run tests", status: "pending" }
+            ])
+          }
+        }
+      ]
+    }),
+    line({ step_index: 2, type: "GENERIC", content: "ok" }),
+    line({ step_index: 3, type: "GENERIC", content: "ok" }),
+    line({ step_index: 4, type: "GENERIC", content: "ok" }),
+    line({ step_index: 5, type: "GENERIC", content: "ok" }),
+    line({
+      step_index: 6,
+      type: "PLANNER_RESPONSE",
+      tool_calls: [
+        { name: "run_command", args: { CommandLine: '"npm test"', toolSummary: '"Run unit tests"' } },
+        { name: "edit_file", args: { Path: '"/Users/me/proj/src/app.ts"' } }
+      ]
+    }),
+    line({ step_index: 7, type: "GENERIC", content: "exit 0" })
+  ].join("\n");
+
+  const active = parseTranscriptActivity(transcript, { agentState: "tool_use" });
+  assert.deepEqual(active.runningTools, [
+    { name: "Edit", rawName: "edit_file", target: "app.ts" }
+  ]);
+  assert.deepEqual(active.completedTools, [
+    { name: "Read", count: 2 },
+    { name: "Bash", count: 1 },
+    { name: "memory:search_nodes", count: 1 }
+  ]);
+  assert.deepEqual(active.skills, ["commit"]);
+  assert.deepEqual(active.mcps, ["memory"]);
+  assert.deepEqual(active.steps, {
+    done: 1,
+    total: 3,
+    current: "Write patch",
+    items: [
+      { title: "Read code", status: "done" },
+      { title: "Write patch", status: "in_progress" },
+      { title: "Run tests", status: "pending" }
+    ]
+  });
+
+  // When idle, any remaining pending batch counts as completed with no running tools.
+  const idle = parseTranscriptActivity(transcript, { agentState: "idle" });
+  assert.deepEqual(idle.runningTools, []);
+  assert.deepEqual(idle.completedTools, [
+    { name: "Read", count: 2 },
+    { name: "Edit", count: 1 },
+    { name: "Bash", count: 1 },
+    { name: "memory:search_nodes", count: 1 }
+  ]);
+});
+
+test("parseTranscriptActivity resets tool counts per turn by default and clears finished steps on next turn", () => {
+  const transcript = [
+    line({ step_index: 0, type: "USER_INPUT", content: "<USER_REQUEST>turn 1</USER_REQUEST>" }),
+    line({
+      step_index: 1,
+      type: "PLANNER_RESPONSE",
+      tool_calls: [
+        { name: "read_file", args: { Path: '"/Users/me/.gemini/skills/commit/SKILL.md"' } },
+        { name: "run_command", args: { CommandLine: '"ls"' } },
+        {
+          name: "update_steps",
+          args: {
+            steps: JSON.stringify([
+              { title: "Old step 1", status: "done" },
+              { title: "Old step 2", status: "done" }
+            ])
+          }
+        }
+      ]
+    }),
+    line({ step_index: 2, type: "GENERIC", content: "ok" }),
+    line({ step_index: 3, type: "GENERIC", content: "ok" }),
+    line({ step_index: 4, type: "GENERIC", content: "ok" }),
+    line({ step_index: 5, type: "USER_INPUT", content: "<USER_REQUEST>turn 2</USER_REQUEST>" }),
+    line({
+      step_index: 6,
+      type: "PLANNER_RESPONSE",
+      tool_calls: [{ name: "edit_file", args: { Path: '"/a/b.ts"' } }]
+    }),
+    line({ step_index: 7, type: "GENERIC", content: "ok" })
+  ].join("\n");
+
+  const perTurn = parseTranscriptActivity(transcript, { agentState: "idle", toolsScope: "turn" });
+  assert.deepEqual(perTurn.completedTools, [{ name: "Edit", count: 1 }]);
+  assert.deepEqual(perTurn.skills, ["commit"]);
+  assert.equal(perTurn.steps, null);
+
+  const perSession = parseTranscriptActivity(transcript, { agentState: "idle", toolsScope: "session" });
+  assert.deepEqual(perSession.completedTools, [
+    { name: "Edit", count: 1 },
+    { name: "Bash", count: 1 },
+    { name: "Read", count: 1 }
+  ]);
+});
+
+test("parseTranscriptActivity falls back to command token when toolSummary is absent", () => {
+  const transcript = line({
+    step_index: 1,
+    type: "PLANNER_RESPONSE",
+    tool_calls: [
+      { name: "run_command", args: { CommandLine: '"cd /tmp && NODE_ENV=test git status --short"' } }
+    ]
+  });
+  const snap = parseTranscriptActivity(transcript, { agentState: "working" });
+  assert.deepEqual(snap.runningTools, [
+    { name: "Bash", rawName: "run_command", target: "git status" }
+  ]);
+});
+
+test("collectActivity reads transcript.jsonl from brainDir safely", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-hud-act-"));
+  const convId = "conv-123";
+  const logsDir = path.join(dir, convId, ".system_generated", "logs");
+  fs.mkdirSync(logsDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(logsDir, "transcript.jsonl"),
+    [
+      line({
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        tool_calls: [{ name: "write_file", args: { Path: '"/a/b/foo.ts"' } }]
+      }),
+      line({ step_index: 2, type: "GENERIC", content: "created" })
+    ].join("\n")
+  );
+  try {
+    const snap = collectActivity(convId, { brainDir: dir, agentState: "idle" });
+    assert.ok(snap);
+    assert.deepEqual(snap.completedTools, [{ name: "Write", count: 1 }]);
+    assert.equal(collectActivity("../escape", { brainDir: dir }), null);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("collectActivity enriches subagent title, model, duration, and token usage from subagent transcript", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-hud-sub-"));
+  const parentId = "parent-1";
+  const subId = "sub-123";
+  const parentLogs = path.join(dir, parentId, ".system_generated", "logs");
+  const subLogs = path.join(dir, subId, ".system_generated", "logs");
+  fs.mkdirSync(parentLogs, { recursive: true });
+  fs.mkdirSync(subLogs, { recursive: true });
+
+  fs.writeFileSync(
+    path.join(parentLogs, "transcript.jsonl"),
+    [
+      line({ step_index: 0, type: "USER_INPUT", created_at: "2026-12-04T18:10:59Z", content: "<USER_REQUEST>go</USER_REQUEST>" }),
+      line({
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-12-04T18:10:59Z",
+        tool_calls: [{
+          name: "invoke_subagent",
+          args: {
+            Role: '"Package Version Reader"',
+            TypeName: '"research"',
+            Model: '"flash_lite"',
+            Prompt: '"Read package.json and return version"'
+          }
+        }]
+      }),
+      line({
+        step_index: 2,
+        type: "GENERIC",
+        created_at: "2026-12-04T18:11:12Z",
+        content: `Created the following subagent:\n{\n  "conversationId": "${subId}"\n}`
+      }),
+      line({
+        step_index: 3,
+        type: "SYSTEM_MESSAGE",
+        created_at: "2026-12-04T18:11:16Z",
+        content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-04T18:11:15Z sender=${subId} priority=MESSAGE_PRIORITY_HIGH content=done\n</SYSTEM_MESSAGE>`
+      })
+    ].join("\n")
+  );
+
+  fs.writeFileSync(
+    path.join(subLogs, "transcript.jsonl"),
+    [
+      line({ step_index: 0, type: "SYSTEM_MESSAGE", created_at: "2026-12-04T18:11:12Z" }),
+      line({ step_index: 1, type: "PLANNER_RESPONSE", created_at: "2026-12-04T18:11:12Z", model: "gemini-3.5-flash-lite", input_tokens: 5060, cache_read_tokens: 0, output_tokens: 42 }),
+      line({ step_index: 2, type: "PLANNER_RESPONSE", created_at: "2026-12-04T18:11:15Z", model: "gemini-3.5-flash-lite", input_tokens: 3452, cache_read_tokens: 2022, output_tokens: 63 })
+    ].join("\n")
+  );
+
+  try {
+    const snap = collectActivity(parentId, { brainDir: dir, agentState: "idle" });
+    assert.ok(snap);
+    assert.equal(snap.subagents.length, 1);
+    const sub = snap.subagents[0];
+    assert.equal(sub.id, subId);
+    assert.equal(sub.status, "completed");
+    assert.equal(sub.model, "gemini-3.5-flash-lite");
+    assert.equal(sub.title, "Package Version Reader: Read package.json and return version");
+    assert.equal(sub.totalTokens, 5060 + 42 + 3452 + 2022 + 63);
+    assert.equal(sub.startedAtMs, Date.parse("2026-12-04T18:11:12Z"));
+    assert.equal(sub.endedAtMs, Date.parse("2026-12-04T18:11:15Z"));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

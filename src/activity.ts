@@ -1,0 +1,642 @@
+import fs from "node:fs";
+import path from "node:path";
+import { resolveTranscriptPath, sanitizeTitleText } from "./summary";
+
+export interface RunningTool {
+  name: string;
+  rawName: string;
+  target?: string;
+}
+
+export interface ToolCount {
+  name: string;
+  count: number;
+}
+
+export type StepStatus = "pending" | "in_progress" | "done" | "skipped" | "failed";
+
+export interface StepItem {
+  title: string;
+  status: StepStatus;
+}
+
+export interface StepsProgress {
+  done: number;
+  total: number;
+  current?: string;
+  items: StepItem[];
+}
+
+export type SubagentStatus = "running" | "completed" | "failed";
+
+export interface SubagentActivity {
+  id?: string;
+  role: string;
+  typeName?: string;
+  title: string;
+  status: SubagentStatus;
+  model?: string;
+  startedAtMs?: number;
+  endedAtMs?: number;
+  totalTokens?: number;
+  inCurrentTurn?: boolean;
+}
+
+export interface ActivitySnapshot {
+  runningTools: RunningTool[];
+  completedTools: ToolCount[];
+  skills: string[];
+  mcps: string[];
+  steps: StepsProgress | null;
+  subagents: SubagentActivity[];
+}
+
+export type ToolsScope = "turn" | "session";
+
+export interface CollectActivityOptions {
+  homedir?: string;
+  brainDir?: string;
+  agentState?: string;
+  knownMcpServers?: string[];
+  toolsScope?: ToolsScope;
+  maxBytes?: number;
+}
+
+interface RawToolCall {
+  name?: unknown;
+  args?: Record<string, unknown>;
+}
+
+const defaultMaxBytes = 2 * 1024 * 1024;
+const subagentMaxBytes = 256 * 1024;
+const maxEnrichedSubagents = 6;
+
+function parseIsoMs(raw: unknown): number | undefined {
+  if (typeof raw !== "string" || raw.trim() === "") return undefined;
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) ? ms : undefined;
+}
+
+function shortenPathsInText(text: string): string {
+  return text.replace(/(?:~|\/[A-Za-z0-9._-]+)(?:\/[A-Za-z0-9._-]+)+/g, match => {
+    const base = path.basename(match);
+    return base || match;
+  });
+}
+
+function buildSubagentTitle(role: string, typeName: string, prompt: string): string {
+  const cleanRole = sanitizeTitleText(role);
+  const cleanType = sanitizeTitleText(typeName);
+  const firstLine = prompt
+    .split(/\r?\n/)
+    .map(l => l.trim().replace(/^#+\s*/, ""))
+    .find(Boolean) ?? "";
+  const cleanPrompt = sanitizeTitleText(
+    shortenPathsInText(firstLine.replace(/https?:\/\/(?:www\.)?/gi, ""))
+  );
+  if (cleanRole && cleanPrompt) {
+    if (cleanPrompt.toLowerCase().startsWith(cleanRole.toLowerCase())) {
+      return cleanPrompt;
+    }
+    return `${cleanRole}: ${cleanPrompt}`;
+  }
+  return cleanPrompt || cleanRole || cleanType || "subagent";
+}
+
+function extractSubagentMetrics(transcriptText: string): {
+  model?: string;
+  totalTokens?: number;
+  startedAtMs?: number;
+  endedAtMs?: number;
+} {
+  let model: string | undefined;
+  let totalTokens = 0;
+  let hasTokens = false;
+  let startedAtMs: number | undefined;
+  let endedAtMs: number | undefined;
+
+  for (const line of transcriptText.split("\n")) {
+    if (line.length < 10) continue;
+    const head = line.slice(0, 260);
+    const tsMatch = head.match(/"created_at"\s*:\s*"([^"]+)"/);
+    if (tsMatch) {
+      const ts = parseIsoMs(tsMatch[1]);
+      if (ts !== undefined) {
+        if (startedAtMs === undefined) startedAtMs = ts;
+        endedAtMs = ts;
+      }
+    }
+    if (!/"type"\s*:\s*"PLANNER_RESPONSE"/.test(head)) continue;
+    let entry: {
+      model?: unknown;
+      input_tokens?: unknown;
+      cache_read_tokens?: unknown;
+      output_tokens?: unknown;
+      created_at?: unknown;
+    };
+    try {
+      entry = JSON.parse(line) as typeof entry;
+    } catch {
+      continue;
+    }
+    if (typeof entry.model === "string" && entry.model.trim() !== "") {
+      model = entry.model.trim();
+    }
+    const pos = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v > 0 ? v : 0);
+    const stepTokens = pos(entry.input_tokens) + pos(entry.cache_read_tokens) + pos(entry.output_tokens);
+    if (stepTokens > 0) {
+      totalTokens += stepTokens;
+      hasTokens = true;
+    }
+    const ts = parseIsoMs(entry.created_at);
+    if (ts !== undefined) {
+      if (startedAtMs === undefined) startedAtMs = ts;
+      endedAtMs = ts;
+    }
+  }
+
+  return {
+    model,
+    totalTokens: hasTokens ? totalTokens : undefined,
+    startedAtMs,
+    endedAtMs
+  };
+}
+
+const friendlyToolNames = new Map<string, string>([
+  ["run_command", "Bash"],
+  ["read_file", "Read"],
+  ["view_file", "Read"],
+  ["edit_file", "Edit"],
+  ["replace_file_content", "Edit"],
+  ["multi_replace_file_content", "Edit"],
+  ["write_file", "Write"],
+  ["write_to_file", "Write"],
+  ["search_web", "WebSearch"],
+  ["read_url_content", "WebFetch"],
+  ["grep_search", "Grep"],
+  ["find_by_name", "Glob"],
+  ["list_dir", "List"],
+  ["invoke_subagent", "Agent"],
+  ["define_subagent", "Agent"],
+  ["manage_subagents", "Agent"],
+  ["manage_task", "Task"],
+  ["ask_question", "Ask"],
+  ["run_workflow", "Workflow"],
+  ["schedule", "Schedule"]
+]);
+
+const skillPathRegex = /(?:^|[/\\])skills[/\\]([^/\\]+)[/\\]SKILL\.md$/i;
+
+export function decodeArg(value: unknown): unknown {
+  if (typeof value !== "string") return value;
+  const trimmed = value.trim();
+  if (trimmed === "") return "";
+  const first = trimmed[0];
+  if (first === '"' || first === "[" || first === "{" || trimmed === "true" || trimmed === "false" || trimmed === "null" || /^-?\d/.test(trimmed)) {
+    try {
+      return JSON.parse(trimmed);
+    } catch {
+      return value;
+    }
+  }
+  return value;
+}
+
+function stringArg(args: Record<string, unknown> | undefined, keys: string[]): string {
+  if (!args) return "";
+  for (const key of keys) {
+    if (!(key in args)) continue;
+    const decoded = decodeArg(args[key]);
+    if (typeof decoded === "string" && decoded.trim() !== "") {
+      return decoded.trim();
+    }
+  }
+  return "";
+}
+
+export function extractMcpServer(rawName: string, knownServers: readonly string[] = []): string | null {
+  const doubleUnderscore = rawName.match(/^mcp__([^_]+)__.+$/);
+  if (doubleUnderscore && doubleUnderscore[1]) {
+    return doubleUnderscore[1];
+  }
+  const singleUnderscore = rawName.match(/^mcp_([^_]+)_.+$/);
+  if (singleUnderscore && singleUnderscore[1]) {
+    return singleUnderscore[1];
+  }
+  const colonSplit = rawName.match(/^([A-Za-z0-9][A-Za-z0-9._-]{0,63}):[A-Za-z0-9._-]+$/);
+  if (colonSplit && colonSplit[1] && colonSplit[1] !== "default_api") {
+    return colonSplit[1];
+  }
+  for (const server of knownServers) {
+    const normalized = server.replace(/[^A-Za-z0-9]/g, "_");
+    if (
+      rawName.startsWith(`${server}_`) ||
+      rawName.startsWith(`${server}:`) ||
+      rawName.startsWith(`${server}.`) ||
+      (normalized !== "" && rawName.startsWith(`mcp_${normalized}_`)) ||
+      (normalized !== "" && rawName.startsWith(`${normalized}_`))
+    ) {
+      return server;
+    }
+  }
+  return null;
+}
+
+export function displayToolName(rawName: string, knownServers: readonly string[] = []): string {
+  const clean = rawName.replace(/^default_api:/, "");
+  const known = friendlyToolNames.get(clean);
+  if (known) return known;
+  const mcpServer = extractMcpServer(clean, knownServers);
+  if (mcpServer) {
+    const prefixPatterns = [
+      `mcp__${mcpServer}__`,
+      `mcp_${mcpServer}_`,
+      `${mcpServer}:`,
+      `${mcpServer}_`,
+      `${mcpServer}.`
+    ];
+    for (const prefix of prefixPatterns) {
+      if (clean.startsWith(prefix) && clean.length > prefix.length) {
+        return `${mcpServer}:${clean.slice(prefix.length)}`;
+      }
+    }
+    return mcpServer;
+  }
+  return clean;
+}
+
+function summarizeCommand(commandLine: string): string {
+  const clean = sanitizeTitleText(commandLine);
+  if (!clean) return "";
+  // Drop leading env assignments or cd prefixes so the visible token names the command itself.
+  const withoutCd = clean.replace(/^cd\s+\S+\s*&&\s*/, "");
+  const firstClause = withoutCd.split(/\s*(?:&&|\|\||;|\|)\s*/)[0] ?? withoutCd;
+  const tokens = firstClause.split(/\s+/).filter(Boolean);
+  let i = 0;
+  while (i < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i])) {
+    i += 1;
+  }
+  const cmd = tokens[i] ? path.basename(tokens[i]) : "";
+  const arg = tokens[i + 1] && !tokens[i + 1].startsWith("-") && !tokens[i + 1].includes("/") ? tokens[i + 1] : "";
+  return sanitizeTitleText(arg ? `${cmd} ${arg}` : cmd);
+}
+
+export function extractToolTarget(rawName: string, args: Record<string, unknown> | undefined): string {
+  if (!args) return "";
+  const clean = rawName.replace(/^default_api:/, "");
+  if (
+    clean === "read_file" ||
+    clean === "view_file" ||
+    clean === "edit_file" ||
+    clean === "write_file" ||
+    clean === "write_to_file" ||
+    clean === "replace_file_content" ||
+    clean === "multi_replace_file_content"
+  ) {
+    const p = stringArg(args, ["Path", "path", "TargetFile", "AbsolutePath"]);
+    if (!p) return "";
+    const skillMatch = p.match(skillPathRegex);
+    if (skillMatch && skillMatch[1]) return `${skillMatch[1]}/SKILL.md`;
+    return sanitizeTitleText(path.basename(p));
+  }
+  if (clean === "run_command") {
+    const summary = stringArg(args, ["toolSummary"]);
+    if (summary) return sanitizeTitleText(summary);
+    const cmd = stringArg(args, ["CommandLine", "command"]);
+    return cmd ? summarizeCommand(cmd) : "";
+  }
+  if (clean === "search_web") {
+    return sanitizeTitleText(stringArg(args, ["query", "Query"]));
+  }
+  if (clean === "grep_search") {
+    return sanitizeTitleText(stringArg(args, ["Query", "query", "pattern"]));
+  }
+  if (clean === "find_by_name") {
+    return sanitizeTitleText(stringArg(args, ["Pattern", "pattern"]));
+  }
+  if (clean === "invoke_subagent") {
+    return sanitizeTitleText(stringArg(args, ["Role", "TypeName"]));
+  }
+  if (clean === "manage_task") {
+    return sanitizeTitleText(stringArg(args, ["Action"]));
+  }
+  return "";
+}
+
+function extractSkillFromToolCall(rawName: string, args: Record<string, unknown> | undefined): string | null {
+  const clean = rawName.replace(/^default_api:/, "");
+  if (clean !== "read_file" && clean !== "view_file") return null;
+  const p = stringArg(args, ["Path", "path", "AbsolutePath"]);
+  if (!p) return null;
+  const match = p.match(skillPathRegex);
+  return match && match[1] ? sanitizeTitleText(match[1]) : null;
+}
+
+function normalizeStepStatus(raw: unknown): StepStatus {
+  if (raw === "done" || raw === "in_progress" || raw === "pending" || raw === "skipped" || raw === "failed") {
+    return raw;
+  }
+  return "pending";
+}
+
+function parseUpdateSteps(args: Record<string, unknown> | undefined): StepsProgress | null {
+  if (!args || !("steps" in args)) return null;
+  const decoded = decodeArg(args.steps);
+  if (!Array.isArray(decoded) || decoded.length === 0) return null;
+  let done = 0;
+  let current = "";
+  let firstPending = "";
+  const items: StepItem[] = [];
+  for (const item of decoded) {
+    if (item === null || typeof item !== "object" || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    const title = sanitizeTitleText(rec.title);
+    const status = normalizeStepStatus(rec.status);
+    if (!title) continue;
+    items.push({ title, status });
+    if (status === "done" || status === "skipped") {
+      done += 1;
+    } else if (status === "in_progress" && !current) {
+      current = title;
+    } else if (status === "pending" && !firstPending) {
+      firstPending = title;
+    }
+  }
+  if (items.length === 0) return null;
+  return {
+    done,
+    total: items.length,
+    current: current || (done < items.length ? firstPending : undefined) || undefined,
+    items
+  };
+}
+
+function readTailText(filePath: string, maxBytes: number): string {
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(filePath, "r");
+    const stat = fs.fstatSync(fd);
+    if (stat.size <= 0) return "";
+    const readSize = Math.min(stat.size, maxBytes);
+    const startOffset = stat.size - readSize;
+    const buf = Buffer.alloc(readSize);
+    const bytesRead = fs.readSync(fd, buf, 0, readSize, startOffset);
+    if (bytesRead <= 0) return "";
+    const text = buf.toString("utf8", 0, bytesRead);
+    if (startOffset > 0) {
+      const nl = text.indexOf("\n");
+      return nl >= 0 ? text.slice(nl + 1) : "";
+    }
+    return text;
+  } catch {
+    return "";
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+interface TrackedSubagent extends SubagentActivity {
+  turnIndex: number;
+}
+
+export function parseTranscriptActivity(
+  text: string,
+  opts: { agentState?: string; knownMcpServers?: readonly string[]; toolsScope?: ToolsScope } = {}
+): ActivitySnapshot {
+  const knownServers = opts.knownMcpServers ?? [];
+  const toolsScope: ToolsScope = opts.toolsScope ?? "turn";
+  const counts = new Map<string, { count: number; lastOrder: number }>();
+  const skillSet = new Set<string>();
+  const mcpSet = new Set<string>();
+  let latestSteps: StepsProgress | null = null;
+  let order = 0;
+  let turnIndex = 0;
+  const trackedSubagents: TrackedSubagent[] = [];
+  const subagentById = new Map<string, TrackedSubagent>();
+  const resetFinishedSteps = () => {
+    if (latestSteps !== null && latestSteps.done >= latestSteps.total) {
+      latestSteps = null;
+    }
+  };
+
+  let pendingBatch: Array<{ tc: RawToolCall; subagent?: TrackedSubagent }> = [];
+  let completedInBatch = 0;
+
+  const recordCompleted = (tc: RawToolCall) => {
+    const rawName = typeof tc.name === "string" ? tc.name.replace(/^default_api:/, "") : "";
+    if (!rawName || rawName === "update_steps") return;
+    const label = displayToolName(rawName, knownServers);
+    order += 1;
+    const prev = counts.get(label);
+    counts.set(label, { count: (prev?.count ?? 0) + 1, lastOrder: order });
+  };
+
+  const inspectMetadata = (tc: RawToolCall, createdAtMs?: number): TrackedSubagent | undefined => {
+    const rawName = typeof tc.name === "string" ? tc.name.replace(/^default_api:/, "") : "";
+    if (!rawName) return undefined;
+    if (rawName === "update_steps") {
+      const parsed = parseUpdateSteps(tc.args);
+      if (parsed) latestSteps = parsed;
+      return undefined;
+    }
+    const skill = extractSkillFromToolCall(rawName, tc.args);
+    if (skill) skillSet.add(skill);
+    const mcp = extractMcpServer(rawName, knownServers);
+    if (mcp) mcpSet.add(mcp);
+    if (rawName === "invoke_subagent") {
+      const role = stringArg(tc.args, ["Role", "role"]);
+      const typeName = stringArg(tc.args, ["TypeName", "type_name"]);
+      const prompt = stringArg(tc.args, ["Prompt", "prompt"]);
+      const reqModel = stringArg(tc.args, ["Model", "model"]);
+      const sub: TrackedSubagent = {
+        role: sanitizeTitleText(role || typeName || "subagent"),
+        typeName: sanitizeTitleText(typeName) || undefined,
+        title: buildSubagentTitle(role, typeName, prompt),
+        status: "running",
+        model: reqModel && reqModel !== "inherit" ? reqModel : undefined,
+        startedAtMs: createdAtMs,
+        turnIndex
+      };
+      trackedSubagents.push(sub);
+      return sub;
+    }
+    if (rawName === "swarm" && stringArg(tc.args, ["action"]) === "add") {
+      const name = stringArg(tc.args, ["name"]);
+      const brief = stringArg(tc.args, ["brief"]);
+      const reqModel = stringArg(tc.args, ["model"]);
+      const sub: TrackedSubagent = {
+        role: sanitizeTitleText(name || "worker"),
+        typeName: "swarm",
+        title: buildSubagentTitle(name, "swarm", brief),
+        status: "running",
+        model: reqModel && reqModel !== "inherit" ? reqModel : undefined,
+        startedAtMs: createdAtMs,
+        turnIndex
+      };
+      trackedSubagents.push(sub);
+      return sub;
+    }
+    return undefined;
+  };
+
+  const flushPendingAsCompleted = () => {
+    for (let i = completedInBatch; i < pendingBatch.length; i += 1) {
+      recordCompleted(pendingBatch[i].tc);
+    }
+    pendingBatch = [];
+    completedInBatch = 0;
+  };
+
+  for (const line of text.split("\n")) {
+    if (line.length < 10) continue;
+    const head = line.slice(0, 260);
+    if (/"type"\s*:\s*"GENERIC"/.test(head)) {
+      if (completedInBatch < pendingBatch.length) {
+        const slot = pendingBatch[completedInBatch];
+        recordCompleted(slot.tc);
+        if (slot.subagent) {
+          const idMatch = line.match(/conversationId\\*"\s*:\s*\\*"([0-9A-Za-z_-]{1,128})/);
+          if (idMatch && idMatch[1]) {
+            slot.subagent.id = idMatch[1];
+            subagentById.set(idMatch[1], slot.subagent);
+          }
+          const tsMatch = head.match(/"created_at"\s*:\s*"([^"]+)"/);
+          const ts = tsMatch ? parseIsoMs(tsMatch[1]) : undefined;
+          if (ts !== undefined) {
+            slot.subagent.startedAtMs = ts;
+          }
+        }
+        completedInBatch += 1;
+      }
+      continue;
+    }
+    if (/"type"\s*:\s*"SYSTEM_MESSAGE"/.test(head)) {
+      if (line.includes("sender=")) {
+        const senderMatch = line.match(/sender=([0-9A-Za-z_-]{1,128})/);
+        if (senderMatch && senderMatch[1]) {
+          const sub = subagentById.get(senderMatch[1]);
+          if (sub) {
+            sub.status = "completed";
+            const msgTs = line.match(/timestamp=([^\s\\\]"]+)/);
+            const headTs = head.match(/"created_at"\s*:\s*"([^"]+)"/);
+            sub.endedAtMs = parseIsoMs(msgTs?.[1]) ?? parseIsoMs(headTs?.[1]);
+          }
+        }
+      }
+      continue;
+    }
+    if (/"type"\s*:\s*"USER_INPUT"/.test(head)) {
+      flushPendingAsCompleted();
+      turnIndex += 1;
+      if (toolsScope === "turn") {
+        counts.clear();
+      }
+      resetFinishedSteps();
+      continue;
+    }
+    if (!/"type"\s*:\s*"PLANNER_RESPONSE"/.test(head)) {
+      continue;
+    }
+    flushPendingAsCompleted();
+    if (!line.includes('"tool_calls"')) {
+      continue;
+    }
+    let entry: { tool_calls?: unknown; created_at?: unknown };
+    try {
+      entry = JSON.parse(line) as { tool_calls?: unknown; created_at?: unknown };
+    } catch {
+      continue;
+    }
+    if (!Array.isArray(entry.tool_calls) || entry.tool_calls.length === 0) {
+      continue;
+    }
+    const createdAtMs = parseIsoMs(entry.created_at);
+    const batch: Array<{ tc: RawToolCall; subagent?: TrackedSubagent }> = [];
+    for (const item of entry.tool_calls) {
+      if (item === null || typeof item !== "object" || Array.isArray(item)) continue;
+      const tc = item as RawToolCall;
+      const subagent = inspectMetadata(tc, createdAtMs);
+      batch.push({ tc, subagent });
+    }
+    pendingBatch = batch;
+    completedInBatch = 0;
+  }
+
+  const normalizedState = (opts.agentState ?? "").toLowerCase();
+  const isIdle = normalizedState === "idle" || normalizedState === "error";
+  const runningTools: RunningTool[] = [];
+
+  if (isIdle) {
+    flushPendingAsCompleted();
+  } else {
+    for (let i = completedInBatch; i < pendingBatch.length; i += 1) {
+      const tc = pendingBatch[i].tc;
+      const rawName = typeof tc.name === "string" ? tc.name.replace(/^default_api:/, "") : "";
+      if (!rawName || rawName === "update_steps") continue;
+      const target = extractToolTarget(rawName, tc.args);
+      runningTools.push({
+        name: displayToolName(rawName, knownServers),
+        rawName,
+        target: target || undefined
+      });
+    }
+  }
+
+  const completedTools: ToolCount[] = [...counts.entries()]
+    .sort((a, b) => b[1].count - a[1].count || b[1].lastOrder - a[1].lastOrder)
+    .map(([name, info]) => ({ name, count: info.count }));
+
+  // Keep up to the most recent subagents across the session so payload.subagents from earlier turns
+  // can still match their full task title, real model, duration, and token usage.
+  const allSubagents = trackedSubagents
+    .slice(-maxEnrichedSubagents)
+    .map(({ turnIndex: ti, ...rest }) => ({
+      ...rest,
+      inCurrentTurn: ti === turnIndex || rest.status === "running"
+    }));
+
+  return {
+    runningTools,
+    completedTools,
+    skills: [...skillSet],
+    mcps: [...mcpSet],
+    steps: latestSteps,
+    subagents: allSubagents
+  };
+}
+
+export function collectActivity(conversationId: unknown, opts: CollectActivityOptions = {}): ActivitySnapshot | null {
+  const transcriptPath = resolveTranscriptPath(conversationId, opts.homedir, opts.brainDir);
+  if (!transcriptPath) return null;
+  const text = readTailText(transcriptPath, opts.maxBytes ?? defaultMaxBytes);
+  if (!text) return null;
+  const snapshot = parseTranscriptActivity(text, {
+    agentState: opts.agentState,
+    knownMcpServers: opts.knownMcpServers,
+    toolsScope: opts.toolsScope
+  });
+  for (const sub of snapshot.subagents) {
+    if (!sub.id) continue;
+    const subPath = resolveTranscriptPath(sub.id, opts.homedir, opts.brainDir);
+    if (!subPath) continue;
+    const subText = readTailText(subPath, subagentMaxBytes);
+    if (!subText) continue;
+    const metrics = extractSubagentMetrics(subText);
+    if (metrics.model) sub.model = metrics.model;
+    if (metrics.totalTokens !== undefined) sub.totalTokens = metrics.totalTokens;
+    if (sub.startedAtMs === undefined && metrics.startedAtMs !== undefined) {
+      sub.startedAtMs = metrics.startedAtMs;
+    }
+    if (sub.status === "completed" && sub.endedAtMs === undefined && metrics.endedAtMs !== undefined) {
+      sub.endedAtMs = metrics.endedAtMs;
+    }
+  }
+  return snapshot;
+}
