@@ -5,7 +5,25 @@ import path from "node:path";
 import { Readable } from "node:stream";
 import test, { TestContext } from "node:test";
 import { strip, visibleLen } from "../src/ansi";
-import { defaultConfig, parseConfig } from "../src/config";
+import { defaultConfig as forkDefaultConfig, parseConfig } from "../src/config";
+
+function classicConfig() {
+  return {
+    ...forkDefaultConfig(),
+    showPlan: true,
+    flowHeader: false,
+    contextValue: "percent",
+    showTokenSpeed: false,
+    showTtft: true,
+    showCacheHit: false,
+    showEnv: false,
+    showTools: false,
+    showSkills: false,
+    showMcps: false,
+    showTodos: false,
+    showAgents: false
+  };
+}
 import { renderStatusline, runCli } from "../src/main";
 import { Payload, render } from "../src/statusline";
 import {
@@ -209,7 +227,7 @@ test("resolveTitle enforces override precedence and title_source modes", () => {
 });
 
 test("config parses title_source, title_max_columns, and title_priority with safe defaults", () => {
-  const def = defaultConfig();
+  const def = forkDefaultConfig();
   assert.equal(def.titleSource, "title");
   assert.equal(def.titleMaxColumns, 24);
   assert.equal(def.titlePriority, "low");
@@ -250,7 +268,7 @@ test("high-priority titles keep summary visible on narrow terminals and use cust
     conversation_title: "Investigate multi-window statusline summary display"
   };
   const config = {
-    ...defaultConfig(),
+    ...classicConfig(),
     color: false,
     showIcons: false,
     showTitle: true,
@@ -300,7 +318,7 @@ test("renderStatusline resolves custom title over first prompt and respects titl
     terminal_width: 140
   });
   const cfg = {
-    ...defaultConfig(),
+    ...classicConfig(),
     color: false,
     showIcons: false,
     showTitle: true,
@@ -420,7 +438,7 @@ test("an unreadable custom title does not break rendering", t => {
   const dir = mkTempDir(t);
   fs.mkdirSync(path.join(dir, "conv-1.txt"));
   const payload = JSON.stringify({ conversation_id: "conv-1", conversation_title: "Generated title", terminal_width: 140 });
-  const cfg = { ...defaultConfig(), color: false, showTitle: true };
+  const cfg = { ...classicConfig(), color: false, showTitle: true };
   assert.ok(renderStatusline(payload, cfg, null, null, { titlesDir: dir, envTitle: "" }).includes("Generated title"));
 });
 
@@ -428,7 +446,7 @@ test("a blank AGY_HUD_TITLE does not hide the custom title", t => {
   const dir = mkTempDir(t);
   setCustomTitle("conv-1", "User custom summary", dir);
   const payload = JSON.stringify({ conversation_id: "conv-1", conversation_title: "Generated title", terminal_width: 140 });
-  const cfg = { ...defaultConfig(), color: false, showTitle: true };
+  const cfg = { ...classicConfig(), color: false, showTitle: true };
   assert.ok(renderStatusline(payload, cfg, null, null, { titlesDir: dir, envTitle: " \u200b " }).includes("User custom summary"));
 });
 
@@ -445,7 +463,7 @@ test("a first prompt cut by the read buffer is unescaped like JSON", t => {
   }
 });
 
-const highConfig = { ...defaultConfig(), color: false, showIcons: false, showTitle: true, titlePriority: "high" as const };
+const highConfig = { ...classicConfig(), color: false, showIcons: false, showTitle: true, titlePriority: "high" as const };
 
 test("title commands reject noncanonical IDs without touching the lowercase title", async t => {
   const dir = mkTempDir(t);

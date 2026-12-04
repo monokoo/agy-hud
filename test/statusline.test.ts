@@ -3,9 +3,27 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { strip, visibleLen } from "../src/ansi";
-import { defaultConfig, Config } from "../src/config";
+import { defaultConfig as forkDefaultConfig, Config } from "../src/config";
 import { Cache } from "../src/quota";
 import { Payload, render, shortModelName, formatCost } from "../src/statusline";
+
+function defaultConfig(): Config {
+  return {
+    ...forkDefaultConfig(),
+    showPlan: true,
+    flowHeader: false,
+    contextValue: "percent",
+    showTokenSpeed: false,
+    showTtft: true,
+    showCacheHit: false,
+    showEnv: false,
+    showTools: false,
+    showSkills: false,
+    showMcps: false,
+    showTodos: false,
+    showAgents: false
+  };
+}
 
 function fixturePayload(): Payload {
   return JSON.parse(fs.readFileSync(path.join(__dirname, "..", "..", "testdata", "statusline_payload.json"), "utf8"));

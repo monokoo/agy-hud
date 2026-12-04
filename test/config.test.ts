@@ -5,9 +5,11 @@ import os from "node:os";
 import path from "node:path";
 import { defaultConfig, loadFromPaths, parseConfig } from "../src/config";
 
-test("default config matches open-source defaults", () => {
+test("default config matches fork defaults", () => {
   const got = defaultConfig();
   assert.equal(got.showModel, true);
+  assert.equal(got.showPlan, false);
+  assert.equal(got.flowHeader, true);
   assert.equal(got.showProgressBar, true);
   assert.equal(got.multiline, true);
   assert.equal(got.color, true);
@@ -16,8 +18,20 @@ test("default config matches open-source defaults", () => {
   assert.equal(got.showAgentState, true);
   assert.equal(got.showCost, true);
   assert.equal(got.showIcons, true);
+  assert.equal(got.showTokens, false);
+  assert.equal(got.showCacheHit, true);
+  assert.equal(got.showTokenSpeed, true);
+  assert.equal(got.showTtft, false);
+  assert.equal(got.showEnv, true);
+  assert.equal(got.showTools, true);
+  assert.equal(got.showSkills, true);
+  assert.equal(got.showMcps, true);
+  assert.equal(got.showTodos, false);
+  assert.equal(got.showAgents, true);
+  assert.equal(got.toolsMaxItems, 5);
+  assert.equal(got.toolsScope, "turn");
   assert.equal(got.debug, false);
-  assert.equal(got.contextValue, "percent");
+  assert.equal(got.contextValue, "both");
   assert.equal(got.usageValue, "remaining");
 });
 
@@ -78,24 +92,28 @@ test("show_mode is on by default and honored from config JSON", () => {
   assert.equal(parseConfig(JSON.stringify({ show_mode: false })).showMode, false);
 });
 
-test("token metrics options default to off and honor boolean overrides", () => {
+test("token metrics options honor defaults and boolean overrides", () => {
   const defaults = defaultConfig();
   assert.equal(defaults.showTokens, false);
-  assert.equal(defaults.showTokenSpeed, false);
+  assert.equal(defaults.showTokenSpeed, true);
+  assert.equal(defaults.showCacheHit, true);
+  assert.equal(defaults.showTtft, false);
 
-  const enabled = parseConfig(JSON.stringify({
-    show_tokens: true,
-    show_token_speed: true
+  const disabled = parseConfig(JSON.stringify({
+    show_tokens: false,
+    show_token_speed: false,
+    show_cache_hit: false
   }));
-  assert.equal(enabled.showTokens, true);
-  assert.equal(enabled.showTokenSpeed, true);
+  assert.equal(disabled.showTokens, false);
+  assert.equal(disabled.showTokenSpeed, false);
+  assert.equal(disabled.showCacheHit, false);
 
   const partial = parseConfig(JSON.stringify({
     show_tokens: true,
     show_token_speed: "yes"
   }));
   assert.equal(partial.showTokens, true);
-  assert.equal(partial.showTokenSpeed, false);
+  assert.equal(partial.showTokenSpeed, true);
 });
 
 // Notepad and Windows PowerShell's Set-Content -Encoding utf8 write a UTF-8 BOM. JSON.parse rejects

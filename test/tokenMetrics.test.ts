@@ -377,7 +377,7 @@ test("renderer formats line 3, hit colors, toggles, width degradation, and singl
     context_window: { used_percentage: 12 }, agent_state: "idle", plan_tier: "Ultra", terminal_width: 120
   };
   const metrics: TokenMetrics = { inputTokens: 83_170, cacheHitRatio: 95_692 / 99_449, outputTokens: 16_666, ttftSeconds: 3.9, tokensPerSecond: 104.2 };
-  const cfg = { ...defaultConfig(), color: false, showTokens: true, showTokenSpeed: true };
+  const cfg = { ...defaultConfig(), flowHeader: false, showPlan: true, showTtft: true, showCacheHit: false, color: false, showTokens: true, showTokenSpeed: true };
 
   const full = render(basePayload, { config: cfg, tokenMetrics: metrics }).split("\n");
   assert.equal(full.length, 3);
@@ -454,7 +454,7 @@ test("an Orchestrator session names the model the token line is about", () => {
 
   const metrics: TokenMetrics = { inputTokens: 83_170, cacheHitRatio: 95_692 / 99_449, outputTokens: 16_666, ttftSeconds: 3.9, tokensPerSecond: 104.2, model: "Gemini 4 Hydrogen (High)" };
   const payload: Payload = { cwd: "/work/agy-hud", model: { display_name: "Orchestrator (Neon)" }, context_window: { used_percentage: 12 }, agent_state: "idle", plan_tier: "Pro", terminal_width: 120 };
-  const cfg = { ...defaultConfig(), color: false, showTokens: true, showTokenSpeed: true };
+  const cfg = { ...defaultConfig(), flowHeader: false, showPlan: true, showTtft: true, showCacheHit: false, color: false, showTokens: true, showTokenSpeed: true };
   const line = (p: Partial<Payload> = {}, m: Partial<TokenMetrics> = {}, c: Partial<typeof cfg> = {}) =>
     render({ ...payload, ...p }, { config: { ...cfg, ...c }, tokenMetrics: { ...metrics, ...m } }).split("\n")[2];
   const rest = "Tokens 100k [in 83k (96% cached) · out 17k] │ TTFT 3.9s │ 104 tok/s";
@@ -511,14 +511,14 @@ test("runCli keeps defaults off and tolerates malformed payload types", async ()
   };
 
   const payload = { cwd: "agy-hud", conversation_id: "conv-cli", model: { display_name: "Gemini 4 Neon" }, context_window: { used_percentage: 10 }, agent_state: "idle", terminal_width: 120 };
-  assert.equal((await run({ color: false }, payload)).split("\n").length, 2);
+  assert.equal((await run({ color: false, flow_header: false, show_cache_hit: false, show_token_speed: false, show_env: false, show_tools: false, show_skills: false, show_mcps: false, show_agents: false }, payload)).split("\n").length, 2);
   assert.equal(sqliteLoads, 0);
 
-  const on = (await run({ color: false, show_tokens: true, show_token_speed: true }, payload)).split("\n");
+  const on = (await run({ color: false, flow_header: false, show_ttft: true, show_tokens: true, show_token_speed: true, show_env: false, show_tools: false, show_skills: false, show_mcps: false, show_agents: false }, payload)).split("\n");
   assert.equal(on.length, 3);
   assert.equal(on[2], "Tokens 429k [in 424k (75% cached) · out 5k] │ TTFT 3.9s │ 113 tok/s");
   assert.equal(sqliteLoads, 1);
 
-  const malformed = await run({ color: false, show_tokens: true, show_token_speed: true }, { ...payload, agent_state: 123, conversation_id: { bad: true } });
+  const malformed = await run({ color: false, flow_header: false, show_env: false, show_tokens: true, show_token_speed: true }, { ...payload, agent_state: 123, conversation_id: { bad: true } });
   assert.equal(malformed.split("\n").length, 2);
 });
