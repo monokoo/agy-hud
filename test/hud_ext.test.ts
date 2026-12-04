@@ -358,7 +358,7 @@ test("hides completed subagents when idle or from earlier turns, while keeping r
     }
   ));
   assert.ok(!activeTurn.includes("Package Version Reader"), activeTurn);
-  assert.ok(activeTurn.includes("✓Agent:Code Analyzer: Inspect statusline.ts|3.5 Flash Lite|4s|9.4k"), activeTurn);
+  assert.ok(activeTurn.includes("✓Agent:Code Analyzer: Inspect statusline.ts|3.5 Flash Lite|4s|9k"), activeTurn);
   assert.ok(activeTurn.includes("◐Agent:Test Runner: Run full regression suite|4 Neon High|10s|12k"), activeTurn);
 
   // Idle state: hides all completed subagents, keeps only still-running ones.
