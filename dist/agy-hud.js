@@ -164,9 +164,9 @@ __export(main_exports, {
   version: () => version
 });
 module.exports = __toCommonJS(main_exports);
-var import_node_fs8 = __toESM(require("node:fs"));
-var import_node_os4 = __toESM(require("node:os"));
-var import_node_path7 = __toESM(require("node:path"));
+var import_node_fs10 = __toESM(require("node:fs"));
+var import_node_os5 = __toESM(require("node:os"));
+var import_node_path9 = __toESM(require("node:path"));
 var import_node_child_process3 = require("node:child_process");
 var import_node_crypto = require("node:crypto");
 
@@ -175,6 +175,8 @@ var import_node_fs = __toESM(require("node:fs"));
 function defaultConfig() {
   return {
     showModel: true,
+    showPlan: false,
+    flowHeader: true,
     showProgressBar: true,
     multiline: true,
     color: true,
@@ -189,8 +191,18 @@ function defaultConfig() {
     showMode: true,
     showIcons: true,
     showTokens: false,
-    showTokenSpeed: false,
-    contextValue: "percent",
+    showTokenSpeed: true,
+    showTtft: false,
+    showCacheHit: true,
+    showEnv: true,
+    showTools: true,
+    showSkills: true,
+    showMcps: true,
+    showTodos: false,
+    showAgents: true,
+    toolsMaxItems: 5,
+    toolsScope: "turn",
+    contextValue: "both",
     usageValue: "remaining",
     debug: false
   };
@@ -219,6 +231,8 @@ function stripBom(text) {
 }
 function merge(base, patch) {
   if (typeof patch.show_model === "boolean") base.showModel = patch.show_model;
+  if (typeof patch.show_plan === "boolean") base.showPlan = patch.show_plan;
+  if (typeof patch.flow_header === "boolean") base.flowHeader = patch.flow_header;
   if (typeof patch.show_progress_bar === "boolean") base.showProgressBar = patch.show_progress_bar;
   if (typeof patch.multiline === "boolean") base.multiline = patch.multiline;
   if (typeof patch.color === "boolean") base.color = patch.color;
@@ -240,6 +254,20 @@ function merge(base, patch) {
   if (typeof patch.show_icons === "boolean") base.showIcons = patch.show_icons;
   if (typeof patch.show_tokens === "boolean") base.showTokens = patch.show_tokens;
   if (typeof patch.show_token_speed === "boolean") base.showTokenSpeed = patch.show_token_speed;
+  if (typeof patch.show_ttft === "boolean") base.showTtft = patch.show_ttft;
+  if (typeof patch.show_cache_hit === "boolean") base.showCacheHit = patch.show_cache_hit;
+  if (typeof patch.show_env === "boolean") base.showEnv = patch.show_env;
+  if (typeof patch.show_tools === "boolean") base.showTools = patch.show_tools;
+  if (typeof patch.show_skills === "boolean") base.showSkills = patch.show_skills;
+  if (typeof patch.show_mcps === "boolean") base.showMcps = patch.show_mcps;
+  if (typeof patch.show_todos === "boolean") base.showTodos = patch.show_todos;
+  if (typeof patch.show_agents === "boolean") base.showAgents = patch.show_agents;
+  if (typeof patch.tools_max_items === "number" && Number.isFinite(patch.tools_max_items) && patch.tools_max_items >= 1) {
+    base.toolsMaxItems = Math.min(20, Math.trunc(patch.tools_max_items));
+  }
+  if (patch.tools_scope === "turn" || patch.tools_scope === "session") {
+    base.toolsScope = patch.tools_scope;
+  }
   if (typeof patch.context_value === "string" && patch.context_value !== "") base.contextValue = patch.context_value;
   if (typeof patch.usage_value === "string" && patch.usage_value !== "") base.usageValue = patch.usage_value;
   if (typeof patch.debug === "boolean") base.debug = patch.debug;
@@ -1204,94 +1232,156 @@ function render(payload, opts) {
   const quota = quotaInfo(opts.quota, modelDisplay, payload.quota, opts.now ?? /* @__PURE__ */ new Date());
   const rawTitle = opts.resolvedTitle !== void 0 ? opts.resolvedTitle : payload.conversation_title;
   if (config.multiline) {
-    return renderMultiline(payload, config, width, modelSegment, ctxPct, quota, opts.gitBranch ?? "", stateLabel, opts.tokenMetrics ?? null, rawTitle);
+    return renderMultiline(
+      payload,
+      config,
+      width,
+      modelSegment,
+      ctxPct,
+      quota,
+      opts.gitBranch ?? "",
+      stateLabel,
+      opts.tokenMetrics ?? null,
+      rawTitle,
+      opts.workspaceEnv ?? null,
+      opts.activity ?? null,
+      opts.now ?? /* @__PURE__ */ new Date()
+    );
   }
   return renderSingleLine(payload, config, width, modelSegment, ctxPct, quota, stateLabel, opts.tokenMetrics ?? null, rawTitle);
 }
-function renderMultiline(payload, config, width, modelSegment, ctxPct, quota, branch2, stateLabel, tokenMetrics, rawTitle) {
-  const modelPart = colorize(modelSegment, colorBlue, config.color);
+function renderMultiline(payload, config, width, modelSegment, ctxPct, quota, branch2, stateLabel, tokenMetrics, rawTitle, workspaceEnv, activity, now) {
+  const modelPart = modelSegment !== "" ? colorize(modelSegment, colorBlue, config.color) : "";
   const cwdPart = config.showCWD && payload.cwd ? colorize(withIcon(config, "\uF07C ", "") + import_node_path5.default.basename(payload.cwd), colorYellow, config.color) : "";
   const gitPart = config.showGitBranch && branch2 !== "" ? colorize(renderGitSegment(branch2, config), colorMagenta, config.color) : "";
   const line1Parts = [modelPart, cwdPart, gitPart].filter(Boolean);
   const stateText = config.showAgentState ? colorize(stateLabel, stateColor(stateLabel), config.color) : "";
   const titleText = renderTitle(rawTitle, config);
   const costText = renderCost(payload.cost, config);
-  let line1 = joinHeader(...line1Parts, titleText, stateText, costText);
-  if (config.titlePriority === "high" && titleText !== "") {
-    if (visibleLen(line1) > width) {
-      line1 = joinHeader(...line1Parts, titleText, stateText);
+  let lines;
+  if (config.flowHeader) {
+    let ctx = "Context ";
+    if (config.showProgressBar) {
+      ctx += `${progressBar(ctxPct, 10, config.color)} `;
     }
-    if (visibleLen(line1) > width) {
-      const fitted = fitTitleWithParts(line1Parts, rawTitle, config, width, [stateText], 18);
-      if (fitted) line1 = fitted;
+    ctx += contextValue(config, payload.context_window, ctxPct);
+    if (visibleLen(ctx) > width) {
+      ctx = `Context ${formatInt(ctxPct)}%`;
     }
-    if (visibleLen(line1) > width) {
-      const noCwd = [modelPart, gitPart].filter(Boolean);
-      const fullNoCwd = joinHeader(...noCwd, titleText, stateText);
-      line1 = visibleLen(fullNoCwd) <= width ? fullNoCwd : fitTitleWithParts(noCwd, rawTitle, config, width, [stateText], 12) || line1;
+    let usage2 = usageLabel(config, quota, true);
+    if (usage2 !== "" && visibleLen(usage2) > width) {
+      usage2 = usageLabel(config, quota, false);
     }
-    if (visibleLen(line1) > width) {
-      const fitted = fitTitleWithParts([modelPart], rawTitle, config, width, [stateText], 12);
-      if (fitted) line1 = fitted;
-    }
-    if (visibleLen(line1) > width) {
-      const fitted = fitTitleWithParts([modelPart], rawTitle, config, width, [], 12);
-      if (fitted) line1 = fitted;
-    }
-    if (visibleLen(line1) > width) {
-      line1 = joinHeader(modelPart, stateText);
-    }
-    if (visibleLen(line1) > width) {
-      line1 = modelPart;
-    }
+    const { full: tokFull, ttft, speed } = tokenParts(tokenMetrics, config);
+    const sessionModel = payload.model?.display_name || payload.model?.id || "";
+    const orchLabel = (tokFull !== "" || ttft !== "" || speed !== "") && config.showModel && tokenMetrics?.model && /orchestrator/i.test(sessionModel) ? colorize(shortModelName(tokenMetrics.model), colorBlue, config.color) : "";
+    const envSeg = renderEnvSegment(workspaceEnv, config);
+    const confirmSeg = config.showAgents && payload.tool_confirmation_pending === true ? colorize("\u26A0 Confirm", colorYellow, config.color) : "";
+    const bgSeg = config.showAgents && typeof payload.task_count === "number" && payload.task_count > 0 ? colorize(`\u2699 ${payload.task_count} bg`, colorMuted, config.color) : "";
+    const flowSegments = [
+      modelPart,
+      cwdPart,
+      gitPart,
+      titleText,
+      stateText,
+      confirmSeg,
+      costText,
+      ctx,
+      usage2,
+      orchLabel,
+      tokFull,
+      ttft,
+      speed,
+      envSeg,
+      bgSeg
+    ].filter(Boolean);
+    lines = packFlowLines(flowSegments, width);
   } else {
-    line1Parts.push(stateText);
-    if (visibleLen(line1) > width) {
-      line1 = joinHeader(...line1Parts, costText);
+    let line1 = joinHeader(...line1Parts, titleText, stateText, costText);
+    if (config.titlePriority === "high" && titleText !== "") {
+      if (visibleLen(line1) > width) {
+        line1 = joinHeader(...line1Parts, titleText, stateText);
+      }
+      if (visibleLen(line1) > width) {
+        const fitted = fitTitleWithParts(line1Parts, rawTitle, config, width, [stateText], 18);
+        if (fitted) line1 = fitted;
+      }
+      if (visibleLen(line1) > width) {
+        const noCwd = [modelPart, gitPart].filter(Boolean);
+        const fullNoCwd = joinHeader(...noCwd, titleText, stateText);
+        line1 = visibleLen(fullNoCwd) <= width ? fullNoCwd : fitTitleWithParts(noCwd, rawTitle, config, width, [stateText], 12) || line1;
+      }
+      if (visibleLen(line1) > width) {
+        const fitted = fitTitleWithParts([modelPart], rawTitle, config, width, [stateText], 12);
+        if (fitted) line1 = fitted;
+      }
+      if (visibleLen(line1) > width) {
+        const fitted = fitTitleWithParts([modelPart], rawTitle, config, width, [], 12);
+        if (fitted) line1 = fitted;
+      }
+      if (visibleLen(line1) > width) {
+        line1 = joinHeader(modelPart, stateText);
+      }
+      if (visibleLen(line1) > width) {
+        line1 = modelPart;
+      }
+    } else {
+      line1Parts.push(stateText);
+      if (visibleLen(line1) > width) {
+        line1 = joinHeader(...line1Parts, costText);
+      }
+      if (visibleLen(line1) > width) {
+        line1 = joinHeader(...line1Parts);
+      }
+      if (visibleLen(line1) > width) {
+        line1 = joinHeader(modelPart, gitPart, stateText);
+      }
+      if (visibleLen(line1) > width) {
+        line1 = joinHeader(modelPart, stateText);
+      }
+      if (visibleLen(line1) > width) {
+        line1 = modelPart;
+      }
     }
-    if (visibleLen(line1) > width) {
-      line1 = joinHeader(...line1Parts);
+    line1 = fit(line1, width);
+    let ctx = "Context ";
+    if (config.showProgressBar) {
+      ctx += `${progressBar(ctxPct, 10, config.color)} `;
     }
-    if (visibleLen(line1) > width) {
-      line1 = joinHeader(modelPart, gitPart, stateText);
-    }
-    if (visibleLen(line1) > width) {
-      line1 = joinHeader(modelPart, stateText);
-    }
-    if (visibleLen(line1) > width) {
-      line1 = modelPart;
-    }
-  }
-  line1 = fit(line1, width);
-  let ctx = "Context ";
-  if (config.showProgressBar) {
-    ctx += `${progressBar(ctxPct, 10, config.color)} `;
-  }
-  ctx += contextValue(config, payload.context_window, ctxPct);
-  let line2 = joinHeader(ctx, usageLabel(config, quota, true));
-  if (visibleLen(line2) > width) {
-    const usageNoBar = usageLabel(config, quota, false);
-    line2 = joinHeader(`Context ${contextValue(config, payload.context_window, ctxPct)}`, usageNoBar);
+    ctx += contextValue(config, payload.context_window, ctxPct);
+    let line2 = joinHeader(ctx, usageLabel(config, quota, true));
     if (visibleLen(line2) > width) {
-      line2 = joinHeader(`Context ${formatInt(ctxPct)}%`, usageNoBar);
+      const usageNoBar = usageLabel(config, quota, false);
+      line2 = joinHeader(`Context ${contextValue(config, payload.context_window, ctxPct)}`, usageNoBar);
+      if (visibleLen(line2) > width) {
+        line2 = joinHeader(`Context ${formatInt(ctxPct)}%`, usageNoBar);
+      }
     }
-  }
-  if (visibleLen(line2) > width) {
-    let coreUsage = "";
-    if (quota.selected) {
-      coreUsage = `Use ${usageValue(config, quota.selected)}`;
+    if (visibleLen(line2) > width) {
+      let coreUsage = "";
+      if (quota.selected) {
+        coreUsage = `Use ${usageValue(config, quota.selected)}`;
+      }
+      line2 = join(`Ctx ${formatInt(ctxPct)}%`, coreUsage);
     }
-    line2 = join(`Ctx ${formatInt(ctxPct)}%`, coreUsage);
+    if (visibleLen(line2) > width) {
+      line2 = `${formatInt(ctxPct)}%`;
+    }
+    line2 = fit(line2, width);
+    lines = [line1, line2];
+    const tokenLine = renderTokenLine(tokenMetrics, config, width, payload.model?.display_name || payload.model?.id || "");
+    if (tokenLine !== "") lines.push(tokenLine);
+    const envLine = renderEnvLine(workspaceEnv, config, width, payload);
+    if (envLine !== "") lines.push(envLine);
   }
-  if (visibleLen(line2) > width) {
-    line2 = `${formatInt(ctxPct)}%`;
-  }
-  line2 = fit(line2, width);
-  const line3 = renderTokenLine(tokenMetrics, config, width, payload.model?.display_name || payload.model?.id || "");
-  return line3 !== "" ? `${line1}
-${line2}
-${line3}` : `${line1}
-${line2}`;
+  lines.push(...renderToolsLines(activity, config, width));
+  const skillsLine = renderNamedListLine("Skills", activity?.skills ?? [], config.showSkills, config, width);
+  if (skillsLine !== "") lines.push(skillsLine);
+  const mcpsLine = renderNamedListLine("MCPs", activity?.mcps ?? [], config.showMcps, config, width);
+  if (mcpsLine !== "") lines.push(mcpsLine);
+  lines.push(...renderAgentsLines(payload, activity, config, width, now));
+  lines.push(...renderTodoLines(activity, config, width));
+  return lines.join("\n");
 }
 function renderSingleLine(payload, config, width, modelSegment, ctxPct, quota, stateLabel, tokenMetrics, rawTitle) {
   const coloredBadge = colorize(modelSegment, colorBlue, config.color);
@@ -1361,12 +1451,297 @@ function tokenParts(metrics, config) {
       short = `${bare}${paint("hit")}`;
       single = colorize(pct === null ? bare : `${bare} (${formatInt(pct)}% hit)`, colorMuted, config.color);
     }
+  } else if (config.showCacheHit && metrics) {
+    const ratio = metrics.cacheHitRatio;
+    if (typeof ratio === "number" && Number.isFinite(ratio)) {
+      const clamped = Math.max(0, Math.min(100, ratio * 100));
+      const label = `${clamped.toFixed(1)}%`;
+      const pctInt = clampInt(Math.trunc(clamped + 0.5));
+      full = `${colorize("Cache hit", colorMuted, config.color)} ${colorize(label, hitColor(pctInt), config.color)}`;
+      short = `${colorize("Cache", colorMuted, config.color)} ${colorize(label, hitColor(pctInt), config.color)}`;
+      bare = colorize(label, hitColor(pctInt), config.color);
+      single = short;
+    }
   }
-  const ttftVal = config.showTokenSpeed ? pos(metrics?.ttftSeconds) : 0;
+  const ttftVal = config.showTokenSpeed && config.showTtft ? pos(metrics?.ttftSeconds) : 0;
   const tpsVal = config.showTokenSpeed ? pos(metrics?.tokensPerSecond) : 0;
   const ttft = ttftVal > 0 ? colorize(`TTFT ${ttftVal.toFixed(1)}s`, colorMuted, config.color) : "";
   const speed = tpsVal > 0 ? colorize(`${tpsVal >= 10 ? Math.round(tpsVal) : tpsVal.toFixed(1)} tok/s`, colorCyan, config.color) : "";
   return { full, short, bare, single, ttft, speed };
+}
+function renderEnvSegment(env, config) {
+  if (!config.showEnv || !env) return "";
+  const parts = [];
+  if (env.ruleFiles > 0) parts.push(`${env.ruleFiles} ${env.ruleLabel}`);
+  if (env.mcpCount > 0) parts.push(`${env.mcpCount} MCPs`);
+  if (env.hookCount > 0) parts.push(`${env.hookCount} hooks`);
+  if (parts.length === 0) return "";
+  return colorize(parts.join(" \u2502 "), colorMuted, config.color);
+}
+function renderEnvLine(env, config, width, payload) {
+  const parts = [];
+  const envSeg = renderEnvSegment(env, config);
+  if (envSeg !== "") parts.push(envSeg);
+  if (config.showAgents && payload?.tool_confirmation_pending === true) {
+    parts.push(colorize("\u26A0 Confirm", colorYellow, config.color));
+  }
+  if (config.showAgents && typeof payload?.task_count === "number" && payload.task_count > 0) {
+    parts.push(colorize(`\u2699 ${payload.task_count} bg`, colorMuted, config.color));
+  }
+  if (parts.length === 0) return "";
+  return fit(parts.join(colorize(" \u2502 ", colorMuted, config.color)), width);
+}
+function packFlowLines(segments, width) {
+  const lines = [];
+  let current = "";
+  for (const seg of segments) {
+    if (!seg) continue;
+    if (current === "") {
+      current = fit(seg, width);
+      continue;
+    }
+    const candidate = `${current} \u2502 ${seg}`;
+    if (visibleLen(candidate) <= width) {
+      current = candidate;
+    } else {
+      lines.push(current);
+      current = fit(seg, width);
+    }
+  }
+  if (current !== "") lines.push(current);
+  return lines;
+}
+function clipText(text, maxCols) {
+  if (maxCols <= 0) return "";
+  if (visibleLen(text) <= maxCols) return text;
+  if (maxCols === 1) return "\u2026";
+  return `${truncateColumns(text, maxCols - 1)}\u2026`;
+}
+function renderToolsLines(activity, config, width) {
+  if (!config.showTools || !activity) return [];
+  const c = config.color;
+  const items = [];
+  const running = activity.runningTools;
+  const maxRunning = 2;
+  const targetCap = Math.max(8, Math.min(28, Math.floor(width * 0.4)));
+  for (const tool of running.slice(0, maxRunning)) {
+    const target = tool.target ? colorize(`: ${clipText(tool.target, targetCap)}`, colorMuted, c) : "";
+    items.push(`${colorize("\u25D0", colorYellow, c)} ${colorize(tool.name, colorCyan, c)}${target}`);
+  }
+  if (running.length > maxRunning) {
+    items.push(colorize(`+${running.length - maxRunning} running`, colorYellow, c));
+  }
+  for (const done of activity.completedTools.slice(0, config.toolsMaxItems)) {
+    items.push(`${colorize("\u2713", colorGreen, c)} ${colorize(`${done.name} \xD7${done.count}`, colorMuted, c)}`);
+  }
+  if (items.length === 0) return [];
+  const sep = colorize(" \u2502 ", colorMuted, c);
+  const lines = [];
+  let current = "";
+  for (const item of items) {
+    if (current === "") {
+      current = fit(item, width);
+      continue;
+    }
+    const candidate = `${current}${sep}${item}`;
+    if (visibleLen(candidate) <= width) {
+      current = candidate;
+    } else if (lines.length === 0) {
+      lines.push(current);
+      current = fit(item, width);
+    } else {
+      break;
+    }
+  }
+  if (current !== "") lines.push(current);
+  return lines;
+}
+function renderNamedListLine(label, names, enabled, config, width) {
+  if (!enabled || names.length === 0) return "";
+  const c = config.color;
+  const prefix = `${colorize("\u2713", colorGreen, c)} ${colorize(`${label} (${names.length}):`, colorMuted, c)} `;
+  const avail = width - visibleLen(prefix);
+  if (avail <= 2) {
+    return fit(`${colorize("\u2713", colorGreen, c)} ${colorize(`${label} (${names.length})`, colorMuted, c)}`, width);
+  }
+  const joined = names.join(", ");
+  return `${prefix}${colorize(clipText(joined, avail), colorCyan, c)}`;
+}
+function formatSubagentModel(raw, payload) {
+  const value = raw?.trim() || "";
+  if (value === "" || value === "inherit") {
+    const parent = payload.model?.display_name || payload.model?.id || "";
+    return parent ? shortModelName(parent, payload.model?.effort) : "";
+  }
+  const aliasMap = /* @__PURE__ */ new Map([
+    ["flash_lite", "Flash Lite"],
+    ["flash-lite", "Flash Lite"],
+    ["flash", "Flash"],
+    ["pro", "Pro"]
+  ]);
+  const aliased = aliasMap.get(value.toLowerCase());
+  if (aliased) return aliased;
+  if (/^[a-z0-9._-]+$/i.test(value) && value.includes("-")) {
+    const cleaned = value.replace(/^(?:gemini|claude)-/i, "").split("-").filter(Boolean).map((part) => {
+      const low = part.toLowerCase();
+      if (low === "medium") return "Med";
+      if (low === "xhigh") return "XHigh";
+      if (/^\d/.test(part)) return part;
+      return title(part);
+    }).join(" ");
+    return shortModelName(cleaned);
+  }
+  return shortModelName(value);
+}
+function formatSubagentDuration(startedAtMs, endedAtMs, status, nowMs) {
+  if (startedAtMs === void 0 || !Number.isFinite(startedAtMs)) return "";
+  const end = status === "running" ? nowMs : endedAtMs ?? nowMs;
+  const diffSec = Math.max(0, Math.round((end - startedAtMs) / 1e3));
+  if (diffSec < 1) return "<1s";
+  if (diffSec < 60) return `${diffSec}s`;
+  if (diffSec < 3600) {
+    const mins2 = Math.floor(diffSec / 60);
+    const secs = diffSec % 60;
+    return secs > 0 ? `${mins2}m${secs}s` : `${mins2}m`;
+  }
+  const hrs = Math.floor(diffSec / 3600);
+  const mins = Math.floor(diffSec % 3600 / 60);
+  return mins > 0 ? `${hrs}h${mins}m` : `${hrs}h`;
+}
+function normalizeSubagentStatus(raw) {
+  if (raw === "running" || raw === "completed" || raw === "failed") return raw;
+  return "completed";
+}
+function mergeSubagents(payload, activity, config) {
+  const fromTranscript = (activity?.subagents ?? []).map((s) => ({ ...s }));
+  const visibleFromTranscript = config.toolsScope === "turn" ? fromTranscript.filter((s) => s.inCurrentTurn !== false || s.status === "running") : fromTranscript;
+  if (!Array.isArray(payload.subagents) || payload.subagents.length === 0) {
+    return visibleFromTranscript;
+  }
+  const used = /* @__PURE__ */ new Set();
+  const merged = [];
+  for (const p of payload.subagents) {
+    if (!p || typeof p !== "object") continue;
+    const pId = sanitizeTitleText(p.conversation_id || p.id || "");
+    const pRole = sanitizeTitleText(p.role || "");
+    const pName = sanitizeTitleText(p.name || "");
+    const fallbackLabel = pRole || pName;
+    if (!fallbackLabel && !pId) continue;
+    const status = normalizeSubagentStatus(p.status);
+    let matchIdx = -1;
+    for (let i = 0; i < fromTranscript.length; i += 1) {
+      if (used.has(i)) continue;
+      const cand = fromTranscript[i];
+      if (pId && cand.id && cand.id === pId) {
+        matchIdx = i;
+        break;
+      }
+      if (pRole && cand.role.toLowerCase() === pRole.toLowerCase()) {
+        matchIdx = i;
+        break;
+      }
+      if (pName && (cand.role.toLowerCase() === pName.toLowerCase() || cand.typeName && cand.typeName.toLowerCase() === pName.toLowerCase())) {
+        matchIdx = i;
+        break;
+      }
+    }
+    if (matchIdx >= 0) {
+      used.add(matchIdx);
+      const matched = fromTranscript[matchIdx];
+      const payloadTitle = sanitizeTitleText(p.title || p.task || "");
+      merged.push({
+        ...matched,
+        title: payloadTitle || matched.title,
+        model: matched.model || sanitizeTitleText(p.model || "") || void 0,
+        status
+      });
+    } else {
+      const payloadTitle = sanitizeTitleText(p.title || p.task || "");
+      const titleText = payloadTitle ? pRole && !payloadTitle.toLowerCase().startsWith(pRole.toLowerCase()) ? `${pRole}: ${payloadTitle}` : payloadTitle : fallbackLabel;
+      merged.push({
+        id: pId || void 0,
+        role: fallbackLabel || "subagent",
+        title: titleText,
+        model: sanitizeTitleText(p.model || "") || void 0,
+        status
+      });
+    }
+  }
+  for (let i = 0; i < fromTranscript.length; i += 1) {
+    if (used.has(i)) continue;
+    const cand = fromTranscript[i];
+    if (config.toolsScope === "session" || cand.inCurrentTurn !== false || cand.status === "running") {
+      merged.push(cand);
+    }
+  }
+  return merged;
+}
+function renderSubagentLine(sub, payload, config, width, nowMs) {
+  const c = config.color;
+  const marker = sub.status === "running" ? colorize("\u25D0", colorYellow, c) : sub.status === "failed" ? colorize("\u2717", colorRed, c) : colorize("\u2713", colorGreen, c);
+  const titleColor = sub.status === "running" ? colorCyan : sub.status === "failed" ? colorRed : colorMuted;
+  const prefix = `${marker}${colorize("Agent:", colorMuted, c)}`;
+  const sep = colorize("|", colorMuted, c);
+  const modelLabel = formatSubagentModel(sub.model, payload);
+  const durLabel = formatSubagentDuration(sub.startedAtMs, sub.endedAtMs, sub.status, nowMs);
+  const tokLabel = typeof sub.totalTokens === "number" && Number.isFinite(sub.totalTokens) && sub.totalTokens > 0 ? formatTokens(sub.totalTokens) : "";
+  const metaParts = [];
+  if (modelLabel) metaParts.push(colorize(modelLabel, colorBlue, c));
+  if (durLabel) metaParts.push(colorize(durLabel, colorMuted, c));
+  if (tokLabel) metaParts.push(colorize(tokLabel, colorMuted, c));
+  const minTitleCols = 8;
+  while (metaParts.length > 0) {
+    const suffix = `${sep}${metaParts.join(sep)}`;
+    const avail2 = width - visibleLen(prefix) - visibleLen(suffix);
+    if (avail2 >= minTitleCols) {
+      return `${prefix}${colorize(clipText(sub.title, avail2), titleColor, c)}${suffix}`;
+    }
+    metaParts.pop();
+  }
+  const avail = Math.max(4, width - visibleLen(prefix));
+  return fit(`${prefix}${colorize(clipText(sub.title, avail), titleColor, c)}`, width);
+}
+function renderAgentsLines(payload, activity, config, width, now) {
+  if (!config.showAgents) return [];
+  const lines = [];
+  const subagents = mergeSubagents(payload, activity, config);
+  const nowMs = now.getTime();
+  for (const sub of subagents) {
+    lines.push(renderSubagentLine(sub, payload, config, width, nowMs));
+  }
+  return lines;
+}
+function renderTodoLines(activity, config, width) {
+  if (!config.showTodos || !activity?.steps || activity.steps.items.length === 0) return [];
+  const c = config.color;
+  const lines = [];
+  for (let i = 0; i < activity.steps.items.length; i += 1) {
+    const item = activity.steps.items[i];
+    const num = `${i + 1}. `;
+    let marker;
+    let textColor;
+    if (item.status === "done") {
+      marker = colorize("\u2713", colorGreen, c);
+      textColor = colorMuted;
+    } else if (item.status === "in_progress") {
+      marker = colorize("\u25D0", colorYellow, c);
+      textColor = colorCyan;
+    } else if (item.status === "failed") {
+      marker = colorize("\u2717", colorRed, c);
+      textColor = colorRed;
+    } else if (item.status === "skipped") {
+      marker = colorize("\u2298", colorMuted, c);
+      textColor = colorMuted;
+    } else {
+      marker = colorize("\u25CB", colorMuted, c);
+      textColor = colorMuted;
+    }
+    const prefix = `${marker} `;
+    const avail = Math.max(4, width - visibleLen(prefix));
+    const body = clipText(`${num}${item.title}`, avail);
+    lines.push(`${prefix}${colorize(body, textColor, c)}`);
+  }
+  return lines;
 }
 function hitColor(pct) {
   return pct >= 70 ? colorGreen : pct >= 30 ? colorYellow : colorMuted;
@@ -1388,6 +1763,12 @@ function renderTokenLine(metrics, config, width, sessionModel) {
   return candidates.length > 0 ? fit(candidates[candidates.length - 1], width) : "";
 }
 function renderModelSegment(shortModel, rawPlan, config) {
+  if (!config.showPlan) {
+    if (config.showModel && shortModel !== "") {
+      return `${withIcon(config, "\uEE9C ", "")}${shortModel}`;
+    }
+    return "";
+  }
   const trimmed = rawPlan.trim();
   const knownTier = trimmed.match(/^(?:Google AI\s+)?(Pro|Ultra|Free)$/i);
   const plan = knownTier ? title(knownTier[1]) : "Plan ?";
@@ -2079,6 +2460,678 @@ function isFile(p) {
 }
 var safeNonNeg = (v) => v >= 0n && v <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(v) : null;
 
+// src/activity.ts
+var import_node_fs8 = __toESM(require("node:fs"));
+var import_node_path7 = __toESM(require("node:path"));
+var defaultMaxBytes = 2 * 1024 * 1024;
+var subagentMaxBytes = 256 * 1024;
+var maxEnrichedSubagents = 6;
+function parseIsoMs(raw) {
+  if (typeof raw !== "string" || raw.trim() === "") return void 0;
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) ? ms : void 0;
+}
+function shortenPathsInText(text) {
+  return text.replace(/(?:~|\/[A-Za-z0-9._-]+)(?:\/[A-Za-z0-9._-]+)+/g, (match) => {
+    const base = import_node_path7.default.basename(match);
+    return base || match;
+  });
+}
+function buildSubagentTitle(role, typeName, prompt) {
+  const cleanRole = sanitizeTitleText(role);
+  const cleanType = sanitizeTitleText(typeName);
+  const firstLine = prompt.split(/\r?\n/).map((l) => l.trim().replace(/^#+\s*/, "")).find(Boolean) ?? "";
+  const cleanPrompt = sanitizeTitleText(
+    shortenPathsInText(firstLine.replace(/https?:\/\/(?:www\.)?/gi, ""))
+  );
+  if (cleanRole && cleanPrompt) {
+    if (cleanPrompt.toLowerCase().startsWith(cleanRole.toLowerCase())) {
+      return cleanPrompt;
+    }
+    return `${cleanRole}: ${cleanPrompt}`;
+  }
+  return cleanPrompt || cleanRole || cleanType || "subagent";
+}
+function extractSubagentMetrics(transcriptText) {
+  let model;
+  let totalTokens = 0;
+  let hasTokens = false;
+  let startedAtMs;
+  let endedAtMs;
+  for (const line of transcriptText.split("\n")) {
+    if (line.length < 10) continue;
+    const head = line.slice(0, 260);
+    const tsMatch = head.match(/"created_at"\s*:\s*"([^"]+)"/);
+    if (tsMatch) {
+      const ts2 = parseIsoMs(tsMatch[1]);
+      if (ts2 !== void 0) {
+        if (startedAtMs === void 0) startedAtMs = ts2;
+        endedAtMs = ts2;
+      }
+    }
+    if (!/"type"\s*:\s*"PLANNER_RESPONSE"/.test(head)) continue;
+    let entry;
+    try {
+      entry = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (typeof entry.model === "string" && entry.model.trim() !== "") {
+      model = entry.model.trim();
+    }
+    const pos = (v) => typeof v === "number" && Number.isFinite(v) && v > 0 ? v : 0;
+    const stepTokens = pos(entry.input_tokens) + pos(entry.cache_read_tokens) + pos(entry.output_tokens);
+    if (stepTokens > 0) {
+      totalTokens += stepTokens;
+      hasTokens = true;
+    }
+    const ts = parseIsoMs(entry.created_at);
+    if (ts !== void 0) {
+      if (startedAtMs === void 0) startedAtMs = ts;
+      endedAtMs = ts;
+    }
+  }
+  return {
+    model,
+    totalTokens: hasTokens ? totalTokens : void 0,
+    startedAtMs,
+    endedAtMs
+  };
+}
+var friendlyToolNames = /* @__PURE__ */ new Map([
+  ["run_command", "Bash"],
+  ["read_file", "Read"],
+  ["view_file", "Read"],
+  ["edit_file", "Edit"],
+  ["replace_file_content", "Edit"],
+  ["multi_replace_file_content", "Edit"],
+  ["write_file", "Write"],
+  ["write_to_file", "Write"],
+  ["search_web", "WebSearch"],
+  ["read_url_content", "WebFetch"],
+  ["grep_search", "Grep"],
+  ["find_by_name", "Glob"],
+  ["list_dir", "List"],
+  ["invoke_subagent", "Agent"],
+  ["define_subagent", "Agent"],
+  ["manage_subagents", "Agent"],
+  ["manage_task", "Task"],
+  ["ask_question", "Ask"],
+  ["run_workflow", "Workflow"],
+  ["schedule", "Schedule"]
+]);
+var skillPathRegex = /(?:^|[/\\])skills[/\\]([^/\\]+)[/\\]SKILL\.md$/i;
+function decodeArg(value) {
+  if (typeof value !== "string") return value;
+  const trimmed = value.trim();
+  if (trimmed === "") return "";
+  const first = trimmed[0];
+  if (first === '"' || first === "[" || first === "{" || trimmed === "true" || trimmed === "false" || trimmed === "null" || /^-?\d/.test(trimmed)) {
+    try {
+      return JSON.parse(trimmed);
+    } catch {
+      return value;
+    }
+  }
+  return value;
+}
+function stringArg(args, keys) {
+  if (!args) return "";
+  for (const key of keys) {
+    if (!(key in args)) continue;
+    const decoded = decodeArg(args[key]);
+    if (typeof decoded === "string" && decoded.trim() !== "") {
+      return decoded.trim();
+    }
+  }
+  return "";
+}
+function extractMcpServer(rawName, knownServers = []) {
+  const doubleUnderscore = rawName.match(/^mcp__([^_]+)__.+$/);
+  if (doubleUnderscore && doubleUnderscore[1]) {
+    return doubleUnderscore[1];
+  }
+  const singleUnderscore = rawName.match(/^mcp_([^_]+)_.+$/);
+  if (singleUnderscore && singleUnderscore[1]) {
+    return singleUnderscore[1];
+  }
+  const colonSplit = rawName.match(/^([A-Za-z0-9][A-Za-z0-9._-]{0,63}):[A-Za-z0-9._-]+$/);
+  if (colonSplit && colonSplit[1] && colonSplit[1] !== "default_api") {
+    return colonSplit[1];
+  }
+  for (const server of knownServers) {
+    const normalized = server.replace(/[^A-Za-z0-9]/g, "_");
+    if (rawName.startsWith(`${server}_`) || rawName.startsWith(`${server}:`) || rawName.startsWith(`${server}.`) || normalized !== "" && rawName.startsWith(`mcp_${normalized}_`) || normalized !== "" && rawName.startsWith(`${normalized}_`)) {
+      return server;
+    }
+  }
+  return null;
+}
+function displayToolName(rawName, knownServers = []) {
+  const clean = rawName.replace(/^default_api:/, "");
+  const known = friendlyToolNames.get(clean);
+  if (known) return known;
+  const mcpServer = extractMcpServer(clean, knownServers);
+  if (mcpServer) {
+    const prefixPatterns = [
+      `mcp__${mcpServer}__`,
+      `mcp_${mcpServer}_`,
+      `${mcpServer}:`,
+      `${mcpServer}_`,
+      `${mcpServer}.`
+    ];
+    for (const prefix of prefixPatterns) {
+      if (clean.startsWith(prefix) && clean.length > prefix.length) {
+        return `${mcpServer}:${clean.slice(prefix.length)}`;
+      }
+    }
+    return mcpServer;
+  }
+  return clean;
+}
+function summarizeCommand(commandLine) {
+  const clean = sanitizeTitleText(commandLine);
+  if (!clean) return "";
+  const withoutCd = clean.replace(/^cd\s+\S+\s*&&\s*/, "");
+  const firstClause = withoutCd.split(/\s*(?:&&|\|\||;|\|)\s*/)[0] ?? withoutCd;
+  const tokens = firstClause.split(/\s+/).filter(Boolean);
+  let i = 0;
+  while (i < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i])) {
+    i += 1;
+  }
+  const cmd = tokens[i] ? import_node_path7.default.basename(tokens[i]) : "";
+  const arg = tokens[i + 1] && !tokens[i + 1].startsWith("-") && !tokens[i + 1].includes("/") ? tokens[i + 1] : "";
+  return sanitizeTitleText(arg ? `${cmd} ${arg}` : cmd);
+}
+function extractToolTarget(rawName, args) {
+  if (!args) return "";
+  const clean = rawName.replace(/^default_api:/, "");
+  if (clean === "read_file" || clean === "view_file" || clean === "edit_file" || clean === "write_file" || clean === "write_to_file" || clean === "replace_file_content" || clean === "multi_replace_file_content") {
+    const p = stringArg(args, ["Path", "path", "TargetFile", "AbsolutePath"]);
+    if (!p) return "";
+    const skillMatch = p.match(skillPathRegex);
+    if (skillMatch && skillMatch[1]) return `${skillMatch[1]}/SKILL.md`;
+    return sanitizeTitleText(import_node_path7.default.basename(p));
+  }
+  if (clean === "run_command") {
+    const summary = stringArg(args, ["toolSummary"]);
+    if (summary) return sanitizeTitleText(summary);
+    const cmd = stringArg(args, ["CommandLine", "command"]);
+    return cmd ? summarizeCommand(cmd) : "";
+  }
+  if (clean === "search_web") {
+    return sanitizeTitleText(stringArg(args, ["query", "Query"]));
+  }
+  if (clean === "grep_search") {
+    return sanitizeTitleText(stringArg(args, ["Query", "query", "pattern"]));
+  }
+  if (clean === "find_by_name") {
+    return sanitizeTitleText(stringArg(args, ["Pattern", "pattern"]));
+  }
+  if (clean === "invoke_subagent") {
+    return sanitizeTitleText(stringArg(args, ["Role", "TypeName"]));
+  }
+  if (clean === "manage_task") {
+    return sanitizeTitleText(stringArg(args, ["Action"]));
+  }
+  return "";
+}
+function extractSkillFromToolCall(rawName, args) {
+  const clean = rawName.replace(/^default_api:/, "");
+  if (clean !== "read_file" && clean !== "view_file") return null;
+  const p = stringArg(args, ["Path", "path", "AbsolutePath"]);
+  if (!p) return null;
+  const match = p.match(skillPathRegex);
+  return match && match[1] ? sanitizeTitleText(match[1]) : null;
+}
+function normalizeStepStatus(raw) {
+  if (raw === "done" || raw === "in_progress" || raw === "pending" || raw === "skipped" || raw === "failed") {
+    return raw;
+  }
+  return "pending";
+}
+function parseUpdateSteps(args) {
+  if (!args || !("steps" in args)) return null;
+  const decoded = decodeArg(args.steps);
+  if (!Array.isArray(decoded) || decoded.length === 0) return null;
+  let done = 0;
+  let current = "";
+  let firstPending = "";
+  const items = [];
+  for (const item of decoded) {
+    if (item === null || typeof item !== "object" || Array.isArray(item)) continue;
+    const rec = item;
+    const title2 = sanitizeTitleText(rec.title);
+    const status = normalizeStepStatus(rec.status);
+    if (!title2) continue;
+    items.push({ title: title2, status });
+    if (status === "done" || status === "skipped") {
+      done += 1;
+    } else if (status === "in_progress" && !current) {
+      current = title2;
+    } else if (status === "pending" && !firstPending) {
+      firstPending = title2;
+    }
+  }
+  if (items.length === 0) return null;
+  return {
+    done,
+    total: items.length,
+    current: current || (done < items.length ? firstPending : void 0) || void 0,
+    items
+  };
+}
+function readTailText(filePath, maxBytes) {
+  let fd;
+  try {
+    fd = import_node_fs8.default.openSync(filePath, "r");
+    const stat = import_node_fs8.default.fstatSync(fd);
+    if (stat.size <= 0) return "";
+    const readSize = Math.min(stat.size, maxBytes);
+    const startOffset = stat.size - readSize;
+    const buf = Buffer.alloc(readSize);
+    const bytesRead = import_node_fs8.default.readSync(fd, buf, 0, readSize, startOffset);
+    if (bytesRead <= 0) return "";
+    const text = buf.toString("utf8", 0, bytesRead);
+    if (startOffset > 0) {
+      const nl = text.indexOf("\n");
+      return nl >= 0 ? text.slice(nl + 1) : "";
+    }
+    return text;
+  } catch {
+    return "";
+  } finally {
+    if (fd !== void 0) {
+      try {
+        import_node_fs8.default.closeSync(fd);
+      } catch {
+      }
+    }
+  }
+}
+function parseTranscriptActivity(text, opts = {}) {
+  const knownServers = opts.knownMcpServers ?? [];
+  const toolsScope = opts.toolsScope ?? "turn";
+  const counts = /* @__PURE__ */ new Map();
+  const skillSet = /* @__PURE__ */ new Set();
+  const mcpSet = /* @__PURE__ */ new Set();
+  let latestSteps = null;
+  let order = 0;
+  let turnIndex = 0;
+  const trackedSubagents = [];
+  const subagentById = /* @__PURE__ */ new Map();
+  const resetFinishedSteps = () => {
+    if (latestSteps !== null && latestSteps.done >= latestSteps.total) {
+      latestSteps = null;
+    }
+  };
+  let pendingBatch = [];
+  let completedInBatch = 0;
+  const recordCompleted = (tc) => {
+    const rawName = typeof tc.name === "string" ? tc.name.replace(/^default_api:/, "") : "";
+    if (!rawName || rawName === "update_steps") return;
+    const label = displayToolName(rawName, knownServers);
+    order += 1;
+    const prev = counts.get(label);
+    counts.set(label, { count: (prev?.count ?? 0) + 1, lastOrder: order });
+  };
+  const inspectMetadata = (tc, createdAtMs) => {
+    const rawName = typeof tc.name === "string" ? tc.name.replace(/^default_api:/, "") : "";
+    if (!rawName) return void 0;
+    if (rawName === "update_steps") {
+      const parsed = parseUpdateSteps(tc.args);
+      if (parsed) latestSteps = parsed;
+      return void 0;
+    }
+    const skill = extractSkillFromToolCall(rawName, tc.args);
+    if (skill) skillSet.add(skill);
+    const mcp = extractMcpServer(rawName, knownServers);
+    if (mcp) mcpSet.add(mcp);
+    if (rawName === "invoke_subagent") {
+      const role = stringArg(tc.args, ["Role", "role"]);
+      const typeName = stringArg(tc.args, ["TypeName", "type_name"]);
+      const prompt = stringArg(tc.args, ["Prompt", "prompt"]);
+      const reqModel = stringArg(tc.args, ["Model", "model"]);
+      const sub = {
+        role: sanitizeTitleText(role || typeName || "subagent"),
+        typeName: sanitizeTitleText(typeName) || void 0,
+        title: buildSubagentTitle(role, typeName, prompt),
+        status: "running",
+        model: reqModel && reqModel !== "inherit" ? reqModel : void 0,
+        startedAtMs: createdAtMs,
+        turnIndex
+      };
+      trackedSubagents.push(sub);
+      return sub;
+    }
+    if (rawName === "swarm" && stringArg(tc.args, ["action"]) === "add") {
+      const name = stringArg(tc.args, ["name"]);
+      const brief = stringArg(tc.args, ["brief"]);
+      const reqModel = stringArg(tc.args, ["model"]);
+      const sub = {
+        role: sanitizeTitleText(name || "worker"),
+        typeName: "swarm",
+        title: buildSubagentTitle(name, "swarm", brief),
+        status: "running",
+        model: reqModel && reqModel !== "inherit" ? reqModel : void 0,
+        startedAtMs: createdAtMs,
+        turnIndex
+      };
+      trackedSubagents.push(sub);
+      return sub;
+    }
+    return void 0;
+  };
+  const flushPendingAsCompleted = () => {
+    for (let i = completedInBatch; i < pendingBatch.length; i += 1) {
+      recordCompleted(pendingBatch[i].tc);
+    }
+    pendingBatch = [];
+    completedInBatch = 0;
+  };
+  for (const line of text.split("\n")) {
+    if (line.length < 10) continue;
+    const head = line.slice(0, 260);
+    if (/"type"\s*:\s*"GENERIC"/.test(head)) {
+      if (completedInBatch < pendingBatch.length) {
+        const slot = pendingBatch[completedInBatch];
+        recordCompleted(slot.tc);
+        if (slot.subagent) {
+          const idMatch = line.match(/conversationId\\*"\s*:\s*\\*"([0-9A-Za-z_-]{1,128})/);
+          if (idMatch && idMatch[1]) {
+            slot.subagent.id = idMatch[1];
+            subagentById.set(idMatch[1], slot.subagent);
+          }
+          const tsMatch = head.match(/"created_at"\s*:\s*"([^"]+)"/);
+          const ts = tsMatch ? parseIsoMs(tsMatch[1]) : void 0;
+          if (ts !== void 0) {
+            slot.subagent.startedAtMs = ts;
+          }
+        }
+        completedInBatch += 1;
+      }
+      continue;
+    }
+    if (/"type"\s*:\s*"SYSTEM_MESSAGE"/.test(head)) {
+      if (line.includes("sender=")) {
+        const senderMatch = line.match(/sender=([0-9A-Za-z_-]{1,128})/);
+        if (senderMatch && senderMatch[1]) {
+          const sub = subagentById.get(senderMatch[1]);
+          if (sub) {
+            sub.status = "completed";
+            const msgTs = line.match(/timestamp=([^\s\\\]"]+)/);
+            const headTs = head.match(/"created_at"\s*:\s*"([^"]+)"/);
+            sub.endedAtMs = parseIsoMs(msgTs?.[1]) ?? parseIsoMs(headTs?.[1]);
+          }
+        }
+      }
+      continue;
+    }
+    if (/"type"\s*:\s*"USER_INPUT"/.test(head)) {
+      flushPendingAsCompleted();
+      turnIndex += 1;
+      if (toolsScope === "turn") {
+        counts.clear();
+      }
+      resetFinishedSteps();
+      continue;
+    }
+    if (!/"type"\s*:\s*"PLANNER_RESPONSE"/.test(head)) {
+      continue;
+    }
+    flushPendingAsCompleted();
+    if (!line.includes('"tool_calls"')) {
+      continue;
+    }
+    let entry;
+    try {
+      entry = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!Array.isArray(entry.tool_calls) || entry.tool_calls.length === 0) {
+      continue;
+    }
+    const createdAtMs = parseIsoMs(entry.created_at);
+    const batch = [];
+    for (const item of entry.tool_calls) {
+      if (item === null || typeof item !== "object" || Array.isArray(item)) continue;
+      const tc = item;
+      const subagent = inspectMetadata(tc, createdAtMs);
+      batch.push({ tc, subagent });
+    }
+    pendingBatch = batch;
+    completedInBatch = 0;
+  }
+  const normalizedState = (opts.agentState ?? "").toLowerCase();
+  const isIdle = normalizedState === "idle" || normalizedState === "error";
+  const runningTools = [];
+  if (isIdle) {
+    flushPendingAsCompleted();
+  } else {
+    for (let i = completedInBatch; i < pendingBatch.length; i += 1) {
+      const tc = pendingBatch[i].tc;
+      const rawName = typeof tc.name === "string" ? tc.name.replace(/^default_api:/, "") : "";
+      if (!rawName || rawName === "update_steps") continue;
+      const target = extractToolTarget(rawName, tc.args);
+      runningTools.push({
+        name: displayToolName(rawName, knownServers),
+        rawName,
+        target: target || void 0
+      });
+    }
+  }
+  const completedTools = [...counts.entries()].sort((a, b) => b[1].count - a[1].count || b[1].lastOrder - a[1].lastOrder).map(([name, info]) => ({ name, count: info.count }));
+  const allSubagents = trackedSubagents.slice(-maxEnrichedSubagents).map(({ turnIndex: ti, ...rest }) => ({
+    ...rest,
+    inCurrentTurn: ti === turnIndex || rest.status === "running"
+  }));
+  return {
+    runningTools,
+    completedTools,
+    skills: [...skillSet],
+    mcps: [...mcpSet],
+    steps: latestSteps,
+    subagents: allSubagents
+  };
+}
+function collectActivity(conversationId, opts = {}) {
+  const transcriptPath = resolveTranscriptPath(conversationId, opts.homedir, opts.brainDir);
+  if (!transcriptPath) return null;
+  const text = readTailText(transcriptPath, opts.maxBytes ?? defaultMaxBytes);
+  if (!text) return null;
+  const snapshot = parseTranscriptActivity(text, {
+    agentState: opts.agentState,
+    knownMcpServers: opts.knownMcpServers,
+    toolsScope: opts.toolsScope
+  });
+  for (const sub of snapshot.subagents) {
+    if (!sub.id) continue;
+    const subPath = resolveTranscriptPath(sub.id, opts.homedir, opts.brainDir);
+    if (!subPath) continue;
+    const subText = readTailText(subPath, subagentMaxBytes);
+    if (!subText) continue;
+    const metrics = extractSubagentMetrics(subText);
+    if (metrics.model) sub.model = metrics.model;
+    if (metrics.totalTokens !== void 0) sub.totalTokens = metrics.totalTokens;
+    if (sub.startedAtMs === void 0 && metrics.startedAtMs !== void 0) {
+      sub.startedAtMs = metrics.startedAtMs;
+    }
+    if (sub.status === "completed" && sub.endedAtMs === void 0 && metrics.endedAtMs !== void 0) {
+      sub.endedAtMs = metrics.endedAtMs;
+    }
+  }
+  return snapshot;
+}
+
+// src/workspaceEnv.ts
+var import_node_fs9 = __toESM(require("node:fs"));
+var import_node_os4 = __toESM(require("node:os"));
+var import_node_path8 = __toESM(require("node:path"));
+var ruleFilenames = ["AGENTS.md", "GEMINI.md", "CLAUDE.md"];
+var agentDirNames = [".agents", ".agent", "_agents", "_agent"];
+function isFile2(filePath) {
+  try {
+    return import_node_fs9.default.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+function isDir(dirPath) {
+  try {
+    return import_node_fs9.default.statSync(dirPath).isDirectory();
+  } catch {
+    return false;
+  }
+}
+function exists(targetPath) {
+  try {
+    import_node_fs9.default.accessSync(targetPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+function readJsonObject(filePath) {
+  try {
+    const raw = import_node_fs9.default.readFileSync(filePath, "utf8");
+    const parsed = JSON.parse(stripBom(raw));
+    return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+function collectMcpNamesFromFile(filePath, target) {
+  const parsed = readJsonObject(filePath);
+  if (!parsed) return;
+  const servers = parsed.mcpServers;
+  if (servers === null || typeof servers !== "object" || Array.isArray(servers)) return;
+  for (const [name, value] of Object.entries(servers)) {
+    if (!name.trim()) continue;
+    if (value !== null && typeof value === "object" && !Array.isArray(value)) {
+      if (value.disabled === true) continue;
+    }
+    target.add(name.trim());
+  }
+}
+function collectHooksFromFile(filePath, seen) {
+  const parsed = readJsonObject(filePath);
+  if (!parsed) return;
+  for (const [name, value] of Object.entries(parsed)) {
+    if (!name.trim()) continue;
+    if (value === null || typeof value !== "object" || Array.isArray(value)) continue;
+    if (value.enabled === false) continue;
+    seen.add(`${filePath}::${name}`);
+  }
+}
+function collectMarkdownFiles(dirPath, seen) {
+  let count = 0;
+  let entries;
+  try {
+    entries = import_node_fs9.default.readdirSync(dirPath, { withFileTypes: true });
+  } catch {
+    return 0;
+  }
+  for (const entry of entries) {
+    if (!entry.isFile() || !entry.name.toLowerCase().endsWith(".md")) continue;
+    const full = import_node_path8.default.join(dirPath, entry.name);
+    if (!seen.has(full)) {
+      seen.add(full);
+      count += 1;
+    }
+  }
+  return count;
+}
+function walkAncestors(startDir, stopDir, maxLevels) {
+  const dirs = [];
+  let current = import_node_path8.default.resolve(startDir);
+  const resolvedStop = stopDir ? import_node_path8.default.resolve(stopDir) : "";
+  for (let i = 0; i < maxLevels; i += 1) {
+    dirs.push(current);
+    if (exists(import_node_path8.default.join(current, ".git"))) break;
+    if (resolvedStop && current === resolvedStop) break;
+    const parent = import_node_path8.default.dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  return dirs;
+}
+function collectWorkspaceEnv(opts = {}) {
+  const homedir = opts.homedir ?? import_node_os4.default.homedir();
+  const maxLevels = opts.maxLevels ?? 12;
+  const seenRulePaths = /* @__PURE__ */ new Set();
+  const ruleKindCounts = /* @__PURE__ */ new Map();
+  const mcpNames = /* @__PURE__ */ new Set();
+  const seenHooks = /* @__PURE__ */ new Set();
+  const addRuleFile = (filePath, label) => {
+    const resolved = import_node_path8.default.resolve(filePath);
+    if (seenRulePaths.has(resolved) || !isFile2(resolved)) return;
+    seenRulePaths.add(resolved);
+    ruleKindCounts.set(label, (ruleKindCounts.get(label) ?? 0) + 1);
+  };
+  if (opts.cwd && isDir(opts.cwd)) {
+    const ancestors = walkAncestors(opts.cwd, homedir, maxLevels);
+    for (const dir of ancestors) {
+      for (const name of ruleFilenames) {
+        addRuleFile(import_node_path8.default.join(dir, name), name);
+      }
+      for (const agentDir of agentDirNames) {
+        const base = import_node_path8.default.join(dir, agentDir);
+        if (!isDir(base)) continue;
+        const added = collectMarkdownFiles(import_node_path8.default.join(base, "rules"), seenRulePaths);
+        if (added > 0) {
+          ruleKindCounts.set("rules", (ruleKindCounts.get("rules") ?? 0) + added);
+        }
+        collectMcpNamesFromFile(import_node_path8.default.join(base, "mcp_config.json"), mcpNames);
+        collectHooksFromFile(import_node_path8.default.join(base, "hooks.json"), seenHooks);
+      }
+    }
+  }
+  if (homedir) {
+    const globalConfig = import_node_path8.default.join(homedir, ".gemini", "config");
+    if (isDir(globalConfig)) {
+      for (const name of ruleFilenames) {
+        addRuleFile(import_node_path8.default.join(globalConfig, name), name);
+      }
+      const added = collectMarkdownFiles(import_node_path8.default.join(globalConfig, "rules"), seenRulePaths);
+      if (added > 0) {
+        ruleKindCounts.set("rules", (ruleKindCounts.get("rules") ?? 0) + added);
+      }
+      collectMcpNamesFromFile(import_node_path8.default.join(globalConfig, "mcp_config.json"), mcpNames);
+      collectHooksFromFile(import_node_path8.default.join(globalConfig, "hooks.json"), seenHooks);
+      const pluginsDir = import_node_path8.default.join(globalConfig, "plugins");
+      if (isDir(pluginsDir)) {
+        try {
+          const entries = import_node_fs9.default.readdirSync(pluginsDir, { withFileTypes: true }).slice(0, 50);
+          for (const entry of entries) {
+            if (!entry.isDirectory()) continue;
+            const pluginRoot = import_node_path8.default.join(pluginsDir, entry.name);
+            collectMcpNamesFromFile(import_node_path8.default.join(pluginRoot, "mcp_config.json"), mcpNames);
+            collectHooksFromFile(import_node_path8.default.join(pluginRoot, "hooks.json"), seenHooks);
+          }
+        } catch {
+        }
+      }
+    }
+  }
+  let ruleLabel = "rules";
+  if (ruleKindCounts.size === 1) {
+    ruleLabel = [...ruleKindCounts.keys()][0];
+  } else if (ruleKindCounts.size > 1) {
+    const namedDocs = ruleFilenames.filter((name) => (ruleKindCounts.get(name) ?? 0) > 0);
+    if (namedDocs.length === 1 && (ruleKindCounts.get("rules") ?? 0) === 0) {
+      ruleLabel = namedDocs[0];
+    }
+  }
+  return {
+    ruleFiles: seenRulePaths.size,
+    ruleLabel,
+    mcpCount: mcpNames.size,
+    mcpNames: [...mcpNames].sort(),
+    hookCount: seenHooks.size
+  };
+}
+
 // src/doctor.ts
 var iconProbe = [
   { glyph: "\uEE9C", label: "model" },
@@ -2511,11 +3564,39 @@ function renderStatusline(input, cfg = defaultConfig(), cache = null, tokenMetri
       source: cfg.titleSource
     });
   }
+  let workspaceEnv = null;
+  if (cfg.showEnv || cfg.showMcps) {
+    try {
+      const cwd = payload.cwd || payload.workspace?.current_dir || payload.workspace?.project_dir || "";
+      workspaceEnv = collectWorkspaceEnv({
+        cwd: cwd || void 0,
+        homedir: summaryDeps.homedir
+      });
+    } catch {
+      workspaceEnv = null;
+    }
+  }
+  let activity = null;
+  if (cfg.showTools || cfg.showSkills || cfg.showMcps || cfg.showTodos || cfg.showAgents) {
+    try {
+      activity = collectActivity(payload.conversation_id, {
+        homedir: summaryDeps.homedir,
+        brainDir: summaryDeps.brainDir,
+        agentState: payload.agent_state,
+        knownMcpServers: workspaceEnv?.mcpNames,
+        toolsScope: cfg.toolsScope
+      });
+    } catch {
+      activity = null;
+    }
+  }
   try {
     return render(payload, {
       config: cfg,
       quota: cache,
       tokenMetrics,
+      workspaceEnv,
+      activity,
       gitBranch: branch2,
       resolvedTitle
     });
@@ -2532,26 +3613,26 @@ function configPaths() {
   paths.push(...pluginConfigPaths());
   const xdg = process.env.XDG_CONFIG_HOME;
   if (xdg) {
-    paths.push(import_node_path7.default.join(xdg, "agy-hud", "config.json"));
+    paths.push(import_node_path9.default.join(xdg, "agy-hud", "config.json"));
   }
-  const home = import_node_os4.default.homedir();
+  const home = import_node_os5.default.homedir();
   if (home) {
-    paths.push(import_node_path7.default.join(home, ".config", "agy-hud", "config.json"));
+    paths.push(import_node_path9.default.join(home, ".config", "agy-hud", "config.json"));
   }
   return paths;
 }
 function pluginConfigPaths() {
-  const dir = import_node_path7.default.dirname(__filename);
-  return [import_node_path7.default.join(dir, "config.json"), import_node_path7.default.join(dir, "..", "config.json")];
+  const dir = import_node_path9.default.dirname(__filename);
+  return [import_node_path9.default.join(dir, "config.json"), import_node_path9.default.join(dir, "..", "config.json")];
 }
 function userConfigPath() {
   const xdg = process.env.XDG_CONFIG_HOME;
   if (xdg) {
-    return import_node_path7.default.join(xdg, "agy-hud", "config.json");
+    return import_node_path9.default.join(xdg, "agy-hud", "config.json");
   }
-  const home = import_node_os4.default.homedir();
+  const home = import_node_os5.default.homedir();
   if (home) {
-    return import_node_path7.default.join(home, ".config", "agy-hud", "config.json");
+    return import_node_path9.default.join(home, ".config", "agy-hud", "config.json");
   }
   return "";
 }
@@ -2561,21 +3642,21 @@ function quotaCacheWritePath() {
     return explicit;
   }
   const xdg = process.env.XDG_CACHE_HOME;
-  if (xdg && import_node_path7.default.isAbsolute(xdg)) {
-    return import_node_path7.default.join(xdg, "agy-hud", "quota_cache.json");
+  if (xdg && import_node_path9.default.isAbsolute(xdg)) {
+    return import_node_path9.default.join(xdg, "agy-hud", "quota_cache.json");
   }
-  const home = import_node_os4.default.homedir();
+  const home = import_node_os5.default.homedir();
   if (!home) {
     return "";
   }
-  return import_node_path7.default.join(home, ".cache", "agy-hud", "quota_cache.json");
+  return import_node_path9.default.join(home, ".cache", "agy-hud", "quota_cache.json");
 }
 function legacyQuotaCachePath() {
-  const home = import_node_os4.default.homedir();
+  const home = import_node_os5.default.homedir();
   if (!home) {
     return "";
   }
-  return import_node_path7.default.join(home, ".gemini", "antigravity-cli", "scratch", "agy-hud", "quota_cache.json");
+  return import_node_path9.default.join(home, ".gemini", "antigravity-cli", "scratch", "agy-hud", "quota_cache.json");
 }
 function quotaCacheReadCandidates() {
   if (process.env.AGY_HUD_QUOTA_CACHE) {
@@ -2592,7 +3673,7 @@ function loadQuotaFromCandidates(candidates) {
     if (ok) {
       return [cache, true, primaryUnloadable];
     }
-    if (index === 0 && import_node_fs8.default.existsSync(candidate)) {
+    if (index === 0 && import_node_fs10.default.existsSync(candidate)) {
       primaryUnloadable = true;
     }
   }
@@ -2620,7 +3701,7 @@ function shouldUseProcessCWD(payloadCWD) {
   if (payloadCWD.trim() === "") {
     return true;
   }
-  return import_node_path7.default.basename(process.cwd()) === import_node_path7.default.basename(payloadCWD);
+  return import_node_path9.default.basename(process.cwd()) === import_node_path9.default.basename(payloadCWD);
 }
 function validGitCandidatePath(candidate) {
   const trimmed = candidate.trim();
@@ -2628,7 +3709,7 @@ function validGitCandidatePath(candidate) {
     return false;
   }
   try {
-    return import_node_fs8.default.statSync(trimmed).isDirectory();
+    return import_node_fs10.default.statSync(trimmed).isDirectory();
   } catch {
     return false;
   }
@@ -2664,7 +3745,7 @@ function fcList() {
 function agyPluginList() {
   try {
     return (0, import_node_child_process3.execFileSync)("agy", ["plugin", "list", "--json"], {
-      cwd: import_node_os4.default.tmpdir(),
+      cwd: import_node_os5.default.tmpdir(),
       windowsHide: true,
       encoding: "utf8",
       timeout: 5e3,
@@ -2682,20 +3763,20 @@ function doctorDepsFromEnv() {
     bunVersion: process.versions.bun,
     platform: process.platform,
     env: process.env,
-    homedir: import_node_os4.default.homedir(),
+    homedir: import_node_os5.default.homedir(),
     configPaths: configPaths(),
     userConfigPath: userConfigPath(),
     pluginConfigPaths: pluginConfigPaths(),
     readFile: (filePath) => {
       try {
-        return import_node_fs8.default.readFileSync(filePath, "utf8");
+        return import_node_fs10.default.readFileSync(filePath, "utf8");
       } catch {
         return null;
       }
     },
     listDir: (dirPath) => {
       try {
-        return import_node_fs8.default.readdirSync(dirPath);
+        return import_node_fs10.default.readdirSync(dirPath);
       } catch {
         return [];
       }
@@ -2740,10 +3821,10 @@ async function runCli(args, deps = {}) {
     );
     triggerBackgroundRefreshIfNeeded(cachePath, displayCache, payload, primaryUnloadable && !refreshed, cliVersion, probeRejected);
     let tokenMetrics = null;
-    if (cfg.showTokens || cfg.showTokenSpeed) {
+    if (cfg.showTokens || cfg.showTokenSpeed || cfg.showCacheHit) {
       try {
         tokenMetrics = collectTokenMetrics(payload, {
-          includeCounts: cfg.showTokens,
+          includeCounts: cfg.showTokens || cfg.showCacheHit,
           includeSpeed: cfg.showTokenSpeed,
           homedir: deps.tokenMetricsHomedir,
           conversationsDir: deps.tokenMetricsConversationsDir,
@@ -2802,8 +3883,8 @@ async function runCli(args, deps = {}) {
         return 2;
       } finally {
         try {
-          if (flags.lockToken !== "" && import_node_fs8.default.readFileSync(lockPath, "utf8") === flags.lockToken) {
-            import_node_fs8.default.unlinkSync(lockPath);
+          if (flags.lockToken !== "" && import_node_fs10.default.readFileSync(lockPath, "utf8") === flags.lockToken) {
+            import_node_fs10.default.unlinkSync(lockPath);
           }
         } catch {
         }
@@ -3045,21 +4126,21 @@ function triggerBackgroundRefreshIfNeeded(cachePath, cache, payload = null, repa
     return;
   }
   try {
-    if (import_node_fs8.default.existsSync(lockPath)) {
-      const stat = import_node_fs8.default.statSync(lockPath);
+    if (import_node_fs10.default.existsSync(lockPath)) {
+      const stat = import_node_fs10.default.statSync(lockPath);
       const minLockMs = activityRefresh ? 5 * 1e3 : 30 * 1e3;
       if (now.getTime() - stat.mtimeMs < minLockMs) {
         return;
       }
     }
-    import_node_fs8.default.writeFileSync(lockPath, lockToken, { encoding: "utf8", mode: 384 });
+    import_node_fs10.default.writeFileSync(lockPath, lockToken, { encoding: "utf8", mode: 384 });
     spawnQuotaRefresh(cliVersion, lockToken);
   } catch {
   }
 }
 function spawnQuotaRefresh(cliVersion, lockToken) {
   try {
-    const runtimeArgs = process.versions.bun ? [`--config=${import_node_path7.default.resolve(__dirname, "../bunfig.toml")}`] : [];
+    const runtimeArgs = process.versions.bun ? [`--config=${import_node_path9.default.resolve(__dirname, "../bunfig.toml")}`] : [];
     const args = [
       ...runtimeArgs,
       __filename,
@@ -3101,7 +4182,7 @@ function refreshFlags(args) {
 function usageSkipReason(cachePath, lockPath, lockToken, now) {
   let owner = "";
   try {
-    owner = import_node_fs8.default.readFileSync(lockPath, "utf8");
+    owner = import_node_fs10.default.readFileSync(lockPath, "utf8");
   } catch {
   }
   if (lockToken === "" || owner !== lockToken) {
@@ -3133,25 +4214,25 @@ function usageRefreshDue(cache, payload, prevState, marker, now) {
 }
 function takeUsageLock(lockPath, token, now) {
   try {
-    import_node_fs8.default.mkdirSync(import_node_path7.default.dirname(lockPath), { recursive: true, mode: 448 });
+    import_node_fs10.default.mkdirSync(import_node_path9.default.dirname(lockPath), { recursive: true, mode: 448 });
   } catch {
     return false;
   }
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
-      import_node_fs8.default.writeFileSync(lockPath, token, { encoding: "utf8", flag: "wx", mode: 384 });
+      import_node_fs10.default.writeFileSync(lockPath, token, { encoding: "utf8", flag: "wx", mode: 384 });
       return true;
     } catch (error) {
       if (error.code !== "EEXIST") {
         return false;
       }
       try {
-        if (now.getTime() - import_node_fs8.default.statSync(lockPath).mtimeMs <= usageLockStaleMs) {
+        if (now.getTime() - import_node_fs10.default.statSync(lockPath).mtimeMs <= usageLockStaleMs) {
           return false;
         }
         const aside = `${lockPath}.stale-${token}`;
-        import_node_fs8.default.renameSync(lockPath, aside);
-        import_node_fs8.default.rmSync(aside, { force: true });
+        import_node_fs10.default.renameSync(lockPath, aside);
+        import_node_fs10.default.rmSync(aside, { force: true });
       } catch (takeoverError) {
         if (takeoverError.code !== "ENOENT") {
           return false;
@@ -3163,11 +4244,11 @@ function takeUsageLock(lockPath, token, now) {
 }
 function saveUsageCache(cachePath, quota, timestamp = /* @__PURE__ */ new Date()) {
   try {
-    import_node_fs8.default.mkdirSync(import_node_path7.default.dirname(cachePath), { recursive: true, mode: 448 });
+    import_node_fs10.default.mkdirSync(import_node_path9.default.dirname(cachePath), { recursive: true, mode: 448 });
     const cache = { timestamp: timestamp.toISOString(), source: "usage", models: {}, quota };
-    import_node_fs8.default.writeFileSync(cachePath, `${JSON.stringify(cache, null, 2)}
+    import_node_fs10.default.writeFileSync(cachePath, `${JSON.stringify(cache, null, 2)}
 `, { encoding: "utf8", mode: 384 });
-    import_node_fs8.default.chmodSync(cachePath, 384);
+    import_node_fs10.default.chmodSync(cachePath, 384);
   } catch (error) {
     return { ok: false, message: `Could not write the quota cache: ${error instanceof Error ? error.message : String(error)}` };
   }
@@ -3215,7 +4296,7 @@ function readRejectionMarker(cachePath) {
     return null;
   }
   try {
-    const marker = JSON.parse(import_node_fs8.default.readFileSync(markerPath, "utf8"));
+    const marker = JSON.parse(import_node_fs10.default.readFileSync(markerPath, "utf8"));
     if (typeof marker.cliVersion !== "string") {
       return null;
     }
@@ -3231,8 +4312,8 @@ function readRejectionMarker(cachePath) {
 }
 function writeRejectionMarker(cachePath, marker) {
   const markerPath = authRejectedPath(cachePath);
-  import_node_fs8.default.mkdirSync(import_node_path7.default.dirname(markerPath), { recursive: true, mode: 448 });
-  import_node_fs8.default.writeFileSync(markerPath, `${JSON.stringify(marker)}
+  import_node_fs10.default.mkdirSync(import_node_path9.default.dirname(markerPath), { recursive: true, mode: 448 });
+  import_node_fs10.default.writeFileSync(markerPath, `${JSON.stringify(marker)}
 `, { encoding: "utf8", mode: 384 });
 }
 function authRejectedFor(cachePath, cliVersion) {
@@ -3244,7 +4325,7 @@ function recordAuthRejection(cachePath, result, cliVersion) {
   }
   try {
     if (result.ok) {
-      import_node_fs8.default.rmSync(authRejectedPath(cachePath), { force: true });
+      import_node_fs10.default.rmSync(authRejectedPath(cachePath), { force: true });
     } else if (result.authRejected && cliVersion !== "" && !authRejectedFor(cachePath, cliVersion)) {
       writeRejectionMarker(cachePath, { cliVersion, rejectedAt: (/* @__PURE__ */ new Date()).toISOString() });
     }
@@ -3279,7 +4360,7 @@ function loadRefreshStateWithFallback(candidates) {
     if (statePath === "") {
       continue;
     }
-    if (import_node_fs8.default.existsSync(statePath)) {
+    if (import_node_fs10.default.existsSync(statePath)) {
       return loadStatuslineRefreshState(statePath);
     }
   }
@@ -3290,7 +4371,7 @@ function loadStatuslineRefreshState(statePath) {
     return null;
   }
   try {
-    const raw = import_node_fs8.default.readFileSync(statePath, "utf8");
+    const raw = import_node_fs10.default.readFileSync(statePath, "utf8");
     const parsed = JSON.parse(raw);
     return {
       conversationId: typeof parsed.conversationId === "string" ? parsed.conversationId : "",
@@ -3306,8 +4387,8 @@ function saveStatuslineRefreshState(statePath, state2) {
     return;
   }
   try {
-    import_node_fs8.default.mkdirSync(import_node_path7.default.dirname(statePath), { recursive: true, mode: 448 });
-    import_node_fs8.default.writeFileSync(statePath, `${JSON.stringify(state2, null, 2)}
+    import_node_fs10.default.mkdirSync(import_node_path9.default.dirname(statePath), { recursive: true, mode: 448 });
+    import_node_fs10.default.writeFileSync(statePath, `${JSON.stringify(state2, null, 2)}
 `, { encoding: "utf8", mode: 384 });
   } catch {
   }
