@@ -2,9 +2,12 @@ import fs from "node:fs";
 
 export type TitleSource = "title" | "auto" | "first_prompt" | "both";
 export type TitlePriority = "low" | "high";
+export type ToolsScope = "turn" | "session";
 
 export interface Config {
   showModel: boolean;
+  showPlan: boolean;
+  flowHeader: boolean;
   showProgressBar: boolean;
   multiline: boolean;
   color: boolean;
@@ -20,6 +23,16 @@ export interface Config {
   showIcons: boolean;
   showTokens: boolean;
   showTokenSpeed: boolean;
+  showTtft: boolean;
+  showCacheHit: boolean;
+  showEnv: boolean;
+  showTools: boolean;
+  showSkills: boolean;
+  showMcps: boolean;
+  showTodos: boolean;
+  showAgents: boolean;
+  toolsMaxItems: number;
+  toolsScope: ToolsScope;
   contextValue: string;
   usageValue: string;
   debug: boolean;
@@ -28,6 +41,8 @@ export interface Config {
 export function defaultConfig(): Config {
   return {
     showModel: true,
+    showPlan: false,
+    flowHeader: true,
     showProgressBar: true,
     multiline: true,
     color: true,
@@ -42,8 +57,18 @@ export function defaultConfig(): Config {
     showMode: true,
     showIcons: true,
     showTokens: false,
-    showTokenSpeed: false,
-    contextValue: "percent",
+    showTokenSpeed: true,
+    showTtft: false,
+    showCacheHit: true,
+    showEnv: true,
+    showTools: true,
+    showSkills: true,
+    showMcps: true,
+    showTodos: false,
+    showAgents: true,
+    toolsMaxItems: 5,
+    toolsScope: "turn",
+    contextValue: "both",
     usageValue: "remaining",
     debug: false
   };
@@ -78,6 +103,8 @@ export function stripBom(text: string): string {
 
 function merge(base: Config, patch: Record<string, unknown>): Config {
   if (typeof patch.show_model === "boolean") base.showModel = patch.show_model;
+  if (typeof patch.show_plan === "boolean") base.showPlan = patch.show_plan;
+  if (typeof patch.flow_header === "boolean") base.flowHeader = patch.flow_header;
   if (typeof patch.show_progress_bar === "boolean") base.showProgressBar = patch.show_progress_bar;
   if (typeof patch.multiline === "boolean") base.multiline = patch.multiline;
   if (typeof patch.color === "boolean") base.color = patch.color;
@@ -108,6 +135,24 @@ function merge(base: Config, patch: Record<string, unknown>): Config {
   if (typeof patch.show_icons === "boolean") base.showIcons = patch.show_icons;
   if (typeof patch.show_tokens === "boolean") base.showTokens = patch.show_tokens;
   if (typeof patch.show_token_speed === "boolean") base.showTokenSpeed = patch.show_token_speed;
+  if (typeof patch.show_ttft === "boolean") base.showTtft = patch.show_ttft;
+  if (typeof patch.show_cache_hit === "boolean") base.showCacheHit = patch.show_cache_hit;
+  if (typeof patch.show_env === "boolean") base.showEnv = patch.show_env;
+  if (typeof patch.show_tools === "boolean") base.showTools = patch.show_tools;
+  if (typeof patch.show_skills === "boolean") base.showSkills = patch.show_skills;
+  if (typeof patch.show_mcps === "boolean") base.showMcps = patch.show_mcps;
+  if (typeof patch.show_todos === "boolean") base.showTodos = patch.show_todos;
+  if (typeof patch.show_agents === "boolean") base.showAgents = patch.show_agents;
+  if (
+    typeof patch.tools_max_items === "number" &&
+    Number.isFinite(patch.tools_max_items) &&
+    patch.tools_max_items >= 1
+  ) {
+    base.toolsMaxItems = Math.min(20, Math.trunc(patch.tools_max_items));
+  }
+  if (patch.tools_scope === "turn" || patch.tools_scope === "session") {
+    base.toolsScope = patch.tools_scope;
+  }
   if (typeof patch.context_value === "string" && patch.context_value !== "") base.contextValue = patch.context_value;
   if (typeof patch.usage_value === "string" && patch.usage_value !== "") base.usageValue = patch.usage_value;
   if (typeof patch.debug === "boolean") base.debug = patch.debug;

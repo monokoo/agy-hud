@@ -1,0 +1,334 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { strip } from "../src/ansi";
+import { defaultConfig, parseConfig } from "../src/config";
+import { Payload, render } from "../src/statusline";
+
+function basePayload(extra: Partial<Payload> = {}): Payload {
+  return {
+    cwd: "/Users/stones/thirdPartySoftware/agy-hud",
+    model: { display_name: "Gemini 4 Neon", effort: "high" },
+    plan_tier: "Pro",
+    agent_state: "tool_use",
+    terminal_width: 100,
+    context_window: {
+      total_input_tokens: 125000,
+      context_window_size: 1000000
+    },
+    cost: { total_usd: 0.42 },
+    ...extra
+  };
+}
+
+test("parseConfig parses new claude-hud extension flags and matches fork defaults", () => {
+  const def = defaultConfig();
+  assert.equal(def.showPlan, false);
+  assert.equal(def.flowHeader, true);
+  assert.equal(def.showTtft, false);
+  assert.equal(def.showCacheHit, true);
+  assert.equal(def.showTokenSpeed, true);
+  assert.equal(def.showEnv, true);
+  assert.equal(def.showTools, true);
+  assert.equal(def.showSkills, true);
+  assert.equal(def.showMcps, true);
+  assert.equal(def.showTodos, false);
+  assert.equal(def.showAgents, true);
+  assert.equal(def.toolsMaxItems, 5);
+  assert.equal(def.toolsScope, "turn");
+  assert.equal(def.contextValue, "both");
+
+  const custom = parseConfig(JSON.stringify({
+    show_plan: true,
+    flow_header: false,
+    show_ttft: true,
+    show_cache_hit: false,
+    show_env: false,
+    show_tools: false,
+    show_skills: false,
+    show_mcps: false,
+    show_todos: true,
+    show_agents: false,
+    tools_max_items: 8,
+    tools_scope: "session"
+  }));
+  assert.equal(custom.showPlan, true);
+  assert.equal(custom.flowHeader, false);
+  assert.equal(custom.showTtft, true);
+  assert.equal(custom.showCacheHit, false);
+  assert.equal(custom.showEnv, false);
+  assert.equal(custom.showTools, false);
+  assert.equal(custom.showSkills, false);
+  assert.equal(custom.showMcps, false);
+  assert.equal(custom.showTodos, true);
+  assert.equal(custom.showAgents, false);
+  assert.equal(custom.toolsMaxItems, 8);
+  assert.equal(custom.toolsScope, "session");
+});
+
+test("renders compact cache hit + speed without TTFT when show_ttft is false and show_cache_hit is true", () => {
+  const config = {
+    ...defaultConfig(),
+    color: false,
+    flowHeader: false,
+    showTokens: false,
+    showCacheHit: true,
+    showTokenSpeed: true,
+    showTtft: false
+  };
+  const out = strip(render(basePayload(), {
+    config,
+    tokenMetrics: {
+      inputTokens: 95000,
+      outputTokens: 19000,
+      cacheHitRatio: 0.989,
+      ttftSeconds: 3.9,
+      tokensPerSecond: 104.2
+    }
+  }));
+  const lines = out.split("\n");
+  assert.equal(lines.length, 3);
+  assert.equal(lines[2], "Cache hit 98.9% │ 104 tok/s");
+  assert.ok(!out.includes("TTFT"));
+  assert.ok(!out.includes("Tokens "));
+});
+
+test("renders env, running/completed tools, skills, mcps, steps, and subagents lines", () => {
+  const config = {
+    ...defaultConfig(),
+    color: false,
+    flowHeader: false,
+    showTokens: false,
+    showCacheHit: true,
+    showTokenSpeed: true,
+    showTtft: false,
+    showEnv: true,
+    showTools: true,
+    showSkills: true,
+    showMcps: true,
+    showTodos: true,
+    showAgents: true
+  };
+  const out = strip(render(
+    basePayload({
+      subagents: [
+        { name: "research", role: "Codebase Researcher", status: "completed" },
+        { name: "tester", role: "Test Runner", status: "running" }
+      ],
+      task_count: 1,
+      tool_confirmation_pending: true
+    }),
+    {
+      config,
+      gitBranch: "main",
+      tokenMetrics: { inputTokens: 1000, outputTokens: 200, cacheHitRatio: 0.964, tokensPerSecond: 88 },
+      workspaceEnv: { ruleFiles: 2, ruleLabel: "AGENTS.md", mcpCount: 8, mcpNames: ["memory"], hookCount: 1 },
+      activity: {
+        runningTools: [{ name: "Bash", rawName: "run_command", target: "npm test" }],
+        completedTools: [
+          { name: "Bash", count: 18 },
+          { name: "Write", count: 1 }
+        ],
+        skills: ["commit", "agy-customizations"],
+        mcps: ["memory"],
+        steps: {
+          done: 1,
+          total: 3,
+          current: "Wire renderer",
+          items: [
+            { title: "Build parser", status: "done" },
+            { title: "Wire renderer", status: "in_progress" },
+            { title: "Verify live", status: "pending" }
+          ]
+        },
+        subagents: [
+          {
+            role: "Codebase Researcher",
+            title: "Codebase Researcher · Inspect statusline layout",
+            status: "completed",
+            model: "gemini-3.5-flash-lite",
+            startedAtMs: Date.parse("2026-12-04T18:11:12Z"),
+            endedAtMs: Date.parse("2026-12-04T18:11:15Z"),
+            totalTokens: 16250
+          },
+          {
+            role: "Test Runner",
+            title: "Test Runner · Execute full unit test suite",
+            status: "running",
+            model: "gemini-4-neon-high",
+            startedAtMs: Date.parse("2026-12-04T18:11:00Z"),
+            totalTokens: 42100
+          }
+        ]
+      },
+      now: new Date("2026-12-04T18:11:14Z")
+    }
+  ));
+  const lines = out.split("\n");
+  assert.ok(lines.some(l => l === "Cache hit 96.4% │ 88 tok/s"), out);
+  assert.ok(lines.some(l => l === "2 AGENTS.md │ 8 MCPs │ 1 hooks │ ⚠ Confirm │ ⚙ 1 bg"), out);
+  assert.ok(lines.some(l => l.includes("◐ Bash: npm test") && l.includes("✓ Bash ×18") && l.includes("✓ Write ×1")), out);
+  assert.ok(lines.some(l => l === "✓ Skills (2): commit, agy-customizations"), out);
+  assert.ok(lines.some(l => l === "✓ MCPs (1): memory"), out);
+  assert.ok(!lines.some(l => l === "⚠ Confirm │ ⚙ 1 bg"), out);
+  assert.ok(lines.some(l => l === "✓Agent:Codebase Researcher · Inspect statusline layout|3.5 Flash Lite|3s|16k"), out);
+  assert.ok(lines.some(l => l === "◐Agent:Test Runner · Execute full unit test suite|4 Neon High|14s|42k"), out);
+  assert.ok(lines.some(l => l === "✓ 1. Build parser"), out);
+  assert.ok(lines.some(l => l === "◐ 2. Wire renderer"), out);
+  assert.ok(lines.some(l => l === "○ 3. Verify live"), out);
+});
+
+test("wraps tools onto a second line on narrow terminals and omits empty optional lines", () => {
+  const config = {
+    ...defaultConfig(),
+    color: false,
+    flowHeader: false,
+    showEnv: true,
+    showTools: true,
+    showSkills: true,
+    showMcps: true,
+    showTodos: true,
+    showAgents: true
+  };
+  const out = strip(render(basePayload({ terminal_width: 46 }), {
+    config,
+    workspaceEnv: { ruleFiles: 0, ruleLabel: "rules", mcpCount: 0, mcpNames: [], hookCount: 0 },
+    activity: {
+      runningTools: [{ name: "Bash", rawName: "run_command", target: "wt-master-check" }],
+      completedTools: [
+        { name: "Bash", count: 18 },
+        { name: "Write", count: 1 }
+      ],
+      skills: [],
+      mcps: [],
+      steps: null,
+      subagents: []
+    }
+  }));
+  const lines = out.split("\n");
+  // line1 + line2 + 2 wrapped tool lines; no env/skills/mcps/progress lines
+  assert.equal(lines.length, 4, out);
+  assert.match(lines[2], /◐ Bash: wt-master-check/);
+  assert.match(lines[3], /✓ Write ×1/);
+});
+
+test("flow_header packs header, context, usage, cache/speed, and env into one line on wide screens and wraps on narrow screens", () => {
+  const config = {
+    ...defaultConfig(),
+    color: false,
+    showIcons: false,
+    showPlan: false,
+    flowHeader: true,
+    showTokens: false,
+    showCacheHit: true,
+    showTokenSpeed: true,
+    showTtft: false,
+    showEnv: true,
+    showTools: true
+  };
+  const wide = strip(render(basePayload({ terminal_width: 220 }), {
+    config,
+    gitBranch: "main",
+    tokenMetrics: { inputTokens: 1000, outputTokens: 200, cacheHitRatio: 0.973, tokensPerSecond: 92 },
+    workspaceEnv: { ruleFiles: 1, ruleLabel: "AGENTS.md", mcpCount: 0, mcpNames: [], hookCount: 0 },
+    activity: {
+      runningTools: [{ name: "Bash", rawName: "run_command", target: "npm test" }],
+      completedTools: [{ name: "Read", count: 4 }],
+      skills: [],
+      mcps: [],
+      steps: null,
+      subagents: []
+    }
+  }));
+  const wideLines = wide.split("\n");
+  assert.equal(wideLines.length, 2, wide);
+  assert.ok(!wideLines[0].includes("Pro"), wideLines[0]);
+  assert.ok(wideLines[0].includes("4 Neon High") && wideLines[0].includes("Context ") && wideLines[0].includes("Cache hit 97.3%") && wideLines[0].includes("92 tok/s") && wideLines[0].includes("1 AGENTS.md"), wideLines[0]);
+  assert.match(wideLines[1], /◐ Bash: npm test/);
+
+  const narrow = strip(render(basePayload({ terminal_width: 60 }), {
+    config,
+    gitBranch: "main",
+    tokenMetrics: { inputTokens: 1000, outputTokens: 200, cacheHitRatio: 0.973, tokensPerSecond: 92 },
+    workspaceEnv: { ruleFiles: 1, ruleLabel: "AGENTS.md", mcpCount: 0, mcpNames: [], hookCount: 0 },
+    activity: null
+  }));
+  const narrowLines = narrow.split("\n");
+  assert.ok(narrowLines.length >= 2, narrow);
+  assert.ok(narrow.includes("Cache hit 97.3%") && narrow.includes("92 tok/s") && narrow.includes("1 AGENTS.md"), narrow);
+});
+
+test("subagent line starts with Agent: and dynamically truncates title to fit screen width while preserving model, duration, and tokens", () => {
+  const config = {
+    ...defaultConfig(),
+    color: false,
+    showAgents: true
+  };
+  const out = strip(render(basePayload({ terminal_width: 66 }), {
+    config,
+    activity: {
+      runningTools: [],
+      completedTools: [],
+      skills: [],
+      mcps: [],
+      steps: null,
+      subagents: [
+        {
+          role: "代码分析助手",
+          title: "代码分析助手 · 全面排查子代理状态栏宽度截断与中文字符对齐问题",
+          status: "running",
+          model: "gemini-3.5-flash-lite",
+          startedAtMs: Date.parse("2026-12-04T18:11:00Z"),
+          totalTokens: 16250
+        }
+      ]
+    },
+    now: new Date("2026-12-04T18:11:12Z")
+  }));
+  const agentLine = out.split("\n").find(l => l.startsWith("◐Agent:"));
+  assert.ok(agentLine, out);
+  assert.ok(agentLine.includes("…|3.5 Flash Lite|12s|16k"), agentLine);
+  assert.ok(agentLine.length <= 66, agentLine);
+});
+
+test("completed subagent from an earlier turn still matches full title, model, duration, and tokens when present in payload.subagents", () => {
+  const config = {
+    ...defaultConfig(),
+    color: false,
+    showAgents: true,
+    toolsScope: "turn" as const
+  };
+  const out = strip(render(
+    basePayload({
+      terminal_width: 120,
+      subagents: [{ name: "research", role: "Package Version Reader", status: "completed" }]
+    }),
+    {
+      config,
+      activity: {
+        runningTools: [],
+        completedTools: [],
+        skills: [],
+        mcps: [],
+        steps: null,
+        subagents: [
+          {
+            id: "sub-1",
+            role: "Package Version Reader",
+            typeName: "research",
+            title: "Package Version Reader: Read package.json and return version",
+            status: "completed",
+            model: "gemini-3.5-flash-lite",
+            startedAtMs: Date.parse("2026-12-04T18:11:12Z"),
+            endedAtMs: Date.parse("2026-12-04T18:11:15Z"),
+            totalTokens: 16250,
+            inCurrentTurn: false
+          }
+        ]
+      }
+    }
+  ));
+  assert.ok(
+    out.includes("✓Agent:Package Version Reader: Read package.json and return version|3.5 Flash Lite|3s|16k"),
+    out
+  );
+});

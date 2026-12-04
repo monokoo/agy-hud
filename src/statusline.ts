@@ -3,6 +3,8 @@ import { truncateColumns, visibleLen } from "./ansi";
 import { Cache, CachedQuotaBucket, formatQuotaAmount, isUnsetResetTime, matchModel, usagePercent as quotaUsagePercent, validQuotaAmount } from "./quota";
 import { sanitizeTitleText } from "./summary";
 import type { TokenMetrics } from "./tokenMetrics";
+import type { ActivitySnapshot, SubagentActivity, SubagentStatus } from "./activity";
+import type { WorkspaceEnv } from "./workspaceEnv";
 import path from "node:path";
 
 const colorReset = "\x1b[0m";
@@ -57,6 +59,20 @@ export interface Payload {
     subagent_usd?: number;
     estimated?: boolean;
   };
+  subagents?: Array<{
+    id?: string;
+    conversation_id?: string;
+    name?: string;
+    role?: string;
+    title?: string;
+    task?: string;
+    model?: string;
+    status?: string;
+  }>;
+  task_count?: number;
+  artifact_count?: number;
+  pending_input_count?: number;
+  tool_confirmation_pending?: boolean;
 }
 
 interface OfficialQuotaBucket extends CachedQuotaBucket {
@@ -77,6 +93,8 @@ export interface RenderOptions {
   config: Config;
   quota?: Cache | null;
   tokenMetrics?: TokenMetrics | null;
+  workspaceEnv?: WorkspaceEnv | null;
+  activity?: ActivitySnapshot | null;
   gitBranch?: string;
   resolvedTitle?: string;
   now?: Date;
@@ -169,97 +187,183 @@ export function render(payload: Payload, opts: RenderOptions): string {
   const quota = quotaInfo(opts.quota, modelDisplay, payload.quota, opts.now ?? new Date());
   const rawTitle = opts.resolvedTitle !== undefined ? opts.resolvedTitle : payload.conversation_title;
   if (config.multiline) {
-    return renderMultiline(payload, config, width, modelSegment, ctxPct, quota, opts.gitBranch ?? "", stateLabel, opts.tokenMetrics ?? null, rawTitle);
+    return renderMultiline(
+      payload,
+      config,
+      width,
+      modelSegment,
+      ctxPct,
+      quota,
+      opts.gitBranch ?? "",
+      stateLabel,
+      opts.tokenMetrics ?? null,
+      rawTitle,
+      opts.workspaceEnv ?? null,
+      opts.activity ?? null,
+      opts.now ?? new Date()
+    );
   }
   return renderSingleLine(payload, config, width, modelSegment, ctxPct, quota, stateLabel, opts.tokenMetrics ?? null, rawTitle);
 }
 
-function renderMultiline(payload: Payload, config: Config, width: number, modelSegment: string, ctxPct: number, quota: QuotaDisplay, branch: string, stateLabel: string, tokenMetrics: TokenMetrics | null, rawTitle: unknown): string {
-  const modelPart = colorize(modelSegment, colorBlue, config.color);
+function renderMultiline(
+  payload: Payload,
+  config: Config,
+  width: number,
+  modelSegment: string,
+  ctxPct: number,
+  quota: QuotaDisplay,
+  branch: string,
+  stateLabel: string,
+  tokenMetrics: TokenMetrics | null,
+  rawTitle: unknown,
+  workspaceEnv: WorkspaceEnv | null,
+  activity: ActivitySnapshot | null,
+  now: Date
+): string {
+  const modelPart = modelSegment !== "" ? colorize(modelSegment, colorBlue, config.color) : "";
   const cwdPart = config.showCWD && payload.cwd ? colorize(withIcon(config, " ", "") + path.basename(payload.cwd), colorYellow, config.color) : "";
   const gitPart = config.showGitBranch && branch !== "" ? colorize(renderGitSegment(branch, config), colorMagenta, config.color) : "";
   const line1Parts = [modelPart, cwdPart, gitPart].filter(Boolean);
   const stateText = config.showAgentState ? colorize(stateLabel, stateColor(stateLabel), config.color) : "";
   const titleText = renderTitle(rawTitle, config);
   const costText = renderCost(payload.cost, config);
-  let line1 = joinHeader(...line1Parts, titleText, stateText, costText);
-  if (config.titlePriority === "high" && titleText !== "") {
-    // High-priority summaries stay visible across narrow windows: drop cost first, then shrink the
-    // summary dynamically, then give up cwd and branch before ever dropping the summary itself.
-    if (visibleLen(line1) > width) {
-      line1 = joinHeader(...line1Parts, titleText, stateText);
+
+  let lines: string[];
+  if (config.flowHeader) {
+    let ctx = "Context ";
+    if (config.showProgressBar) {
+      ctx += `${progressBar(ctxPct, 10, config.color)} `;
     }
-    if (visibleLen(line1) > width) {
-      const fitted = fitTitleWithParts(line1Parts, rawTitle, config, width, [stateText], 18);
-      if (fitted) line1 = fitted;
+    ctx += contextValue(config, payload.context_window, ctxPct);
+    if (visibleLen(ctx) > width) {
+      ctx = `Context ${formatInt(ctxPct)}%`;
     }
-    if (visibleLen(line1) > width) {
-      const noCwd = [modelPart, gitPart].filter(Boolean);
-      const fullNoCwd = joinHeader(...noCwd, titleText, stateText);
-      line1 = visibleLen(fullNoCwd) <= width ? fullNoCwd : (fitTitleWithParts(noCwd, rawTitle, config, width, [stateText], 12) || line1);
+    let usage = usageLabel(config, quota, true);
+    if (usage !== "" && visibleLen(usage) > width) {
+      usage = usageLabel(config, quota, false);
     }
-    if (visibleLen(line1) > width) {
-      const fitted = fitTitleWithParts([modelPart], rawTitle, config, width, [stateText], 12);
-      if (fitted) line1 = fitted;
-    }
-    if (visibleLen(line1) > width) {
-      const fitted = fitTitleWithParts([modelPart], rawTitle, config, width, [], 12);
-      if (fitted) line1 = fitted;
-    }
-    if (visibleLen(line1) > width) {
-      line1 = joinHeader(modelPart, stateText);
-    }
-    if (visibleLen(line1) > width) {
-      line1 = modelPart;
-    }
+    const { full: tokFull, ttft, speed } = tokenParts(tokenMetrics, config);
+    const sessionModel = payload.model?.display_name || payload.model?.id || "";
+    const orchLabel = (tokFull !== "" || ttft !== "" || speed !== "") && config.showModel && tokenMetrics?.model && /orchestrator/i.test(sessionModel)
+      ? colorize(shortModelName(tokenMetrics.model), colorBlue, config.color)
+      : "";
+    const envSeg = renderEnvSegment(workspaceEnv, config);
+    const confirmSeg = config.showAgents && payload.tool_confirmation_pending === true
+      ? colorize("⚠ Confirm", colorYellow, config.color)
+      : "";
+    const bgSeg = config.showAgents && typeof payload.task_count === "number" && payload.task_count > 0
+      ? colorize(`⚙ ${payload.task_count} bg`, colorMuted, config.color)
+      : "";
+    const flowSegments = [
+      modelPart,
+      cwdPart,
+      gitPart,
+      titleText,
+      stateText,
+      confirmSeg,
+      costText,
+      ctx,
+      usage,
+      orchLabel,
+      tokFull,
+      ttft,
+      speed,
+      envSeg,
+      bgSeg
+    ].filter(Boolean);
+    lines = packFlowLines(flowSegments, width);
   } else {
-    // The title is the first thing given up, then cost, then the rest in their existing order.
-    line1Parts.push(stateText);
-    if (visibleLen(line1) > width) {
-      line1 = joinHeader(...line1Parts, costText);
+    let line1 = joinHeader(...line1Parts, titleText, stateText, costText);
+    if (config.titlePriority === "high" && titleText !== "") {
+      // High-priority summaries stay visible across narrow windows: drop cost first, then shrink the
+      // summary dynamically, then give up cwd and branch before ever dropping the summary itself.
+      if (visibleLen(line1) > width) {
+        line1 = joinHeader(...line1Parts, titleText, stateText);
+      }
+      if (visibleLen(line1) > width) {
+        const fitted = fitTitleWithParts(line1Parts, rawTitle, config, width, [stateText], 18);
+        if (fitted) line1 = fitted;
+      }
+      if (visibleLen(line1) > width) {
+        const noCwd = [modelPart, gitPart].filter(Boolean);
+        const fullNoCwd = joinHeader(...noCwd, titleText, stateText);
+        line1 = visibleLen(fullNoCwd) <= width ? fullNoCwd : (fitTitleWithParts(noCwd, rawTitle, config, width, [stateText], 12) || line1);
+      }
+      if (visibleLen(line1) > width) {
+        const fitted = fitTitleWithParts([modelPart], rawTitle, config, width, [stateText], 12);
+        if (fitted) line1 = fitted;
+      }
+      if (visibleLen(line1) > width) {
+        const fitted = fitTitleWithParts([modelPart], rawTitle, config, width, [], 12);
+        if (fitted) line1 = fitted;
+      }
+      if (visibleLen(line1) > width) {
+        line1 = joinHeader(modelPart, stateText);
+      }
+      if (visibleLen(line1) > width) {
+        line1 = modelPart;
+      }
+    } else {
+      // The title is the first thing given up, then cost, then the rest in their existing order.
+      line1Parts.push(stateText);
+      if (visibleLen(line1) > width) {
+        line1 = joinHeader(...line1Parts, costText);
+      }
+      if (visibleLen(line1) > width) {
+        line1 = joinHeader(...line1Parts);
+      }
+      if (visibleLen(line1) > width) {
+        line1 = joinHeader(modelPart, gitPart, stateText);
+      }
+      if (visibleLen(line1) > width) {
+        line1 = joinHeader(modelPart, stateText);
+      }
+      if (visibleLen(line1) > width) {
+        line1 = modelPart;
+      }
     }
-    if (visibleLen(line1) > width) {
-      line1 = joinHeader(...line1Parts);
-    }
-    if (visibleLen(line1) > width) {
-      line1 = joinHeader(modelPart, gitPart, stateText);
-    }
-    if (visibleLen(line1) > width) {
-      line1 = joinHeader(modelPart, stateText);
-    }
-    if (visibleLen(line1) > width) {
-      line1 = modelPart;
-    }
-  }
-  line1 = fit(line1, width);
+    line1 = fit(line1, width);
 
-  let ctx = "Context ";
-  if (config.showProgressBar) {
-    ctx += `${progressBar(ctxPct, 10, config.color)} `;
-  }
-  ctx += contextValue(config, payload.context_window, ctxPct);
+    let ctx = "Context ";
+    if (config.showProgressBar) {
+      ctx += `${progressBar(ctxPct, 10, config.color)} `;
+    }
+    ctx += contextValue(config, payload.context_window, ctxPct);
 
-  let line2 = joinHeader(ctx, usageLabel(config, quota, true));
-  if (visibleLen(line2) > width) {
-    const usageNoBar = usageLabel(config, quota, false);
-    line2 = joinHeader(`Context ${contextValue(config, payload.context_window, ctxPct)}`, usageNoBar);
+    let line2 = joinHeader(ctx, usageLabel(config, quota, true));
     if (visibleLen(line2) > width) {
-      line2 = joinHeader(`Context ${formatInt(ctxPct)}%`, usageNoBar);
+      const usageNoBar = usageLabel(config, quota, false);
+      line2 = joinHeader(`Context ${contextValue(config, payload.context_window, ctxPct)}`, usageNoBar);
+      if (visibleLen(line2) > width) {
+        line2 = joinHeader(`Context ${formatInt(ctxPct)}%`, usageNoBar);
+      }
     }
-  }
-  if (visibleLen(line2) > width) {
-    let coreUsage = "";
-    if (quota.selected) {
-      coreUsage = `Use ${usageValue(config, quota.selected)}`;
+    if (visibleLen(line2) > width) {
+      let coreUsage = "";
+      if (quota.selected) {
+        coreUsage = `Use ${usageValue(config, quota.selected)}`;
+      }
+      line2 = join(`Ctx ${formatInt(ctxPct)}%`, coreUsage);
     }
-    line2 = join(`Ctx ${formatInt(ctxPct)}%`, coreUsage);
+    if (visibleLen(line2) > width) {
+      line2 = `${formatInt(ctxPct)}%`;
+    }
+    line2 = fit(line2, width);
+    lines = [line1, line2];
+    const tokenLine = renderTokenLine(tokenMetrics, config, width, payload.model?.display_name || payload.model?.id || "");
+    if (tokenLine !== "") lines.push(tokenLine);
+    const envLine = renderEnvLine(workspaceEnv, config, width, payload);
+    if (envLine !== "") lines.push(envLine);
   }
-  if (visibleLen(line2) > width) {
-    line2 = `${formatInt(ctxPct)}%`;
-  }
-  line2 = fit(line2, width);
-  const line3 = renderTokenLine(tokenMetrics, config, width, payload.model?.display_name || payload.model?.id || "");
-  return line3 !== "" ? `${line1}\n${line2}\n${line3}` : `${line1}\n${line2}`;
+  lines.push(...renderToolsLines(activity, config, width));
+  const skillsLine = renderNamedListLine("Skills", activity?.skills ?? [], config.showSkills, config, width);
+  if (skillsLine !== "") lines.push(skillsLine);
+  const mcpsLine = renderNamedListLine("MCPs", activity?.mcps ?? [], config.showMcps, config, width);
+  if (mcpsLine !== "") lines.push(mcpsLine);
+  lines.push(...renderAgentsLines(payload, activity, config, width, now));
+  lines.push(...renderTodoLines(activity, config, width));
+  return lines.join("\n");
 }
 
 function renderSingleLine(payload: Payload, config: Config, width: number, modelSegment: string, ctxPct: number, quota: QuotaDisplay, stateLabel: string, tokenMetrics: TokenMetrics | null, rawTitle: unknown): string {
@@ -333,12 +437,360 @@ function tokenParts(metrics: TokenMetrics | null, config: Config) {
       short = `${bare}${paint("hit")}`;
       single = colorize(pct === null ? bare : `${bare} (${formatInt(pct)}% hit)`, colorMuted, config.color);
     }
+  } else if (config.showCacheHit && metrics) {
+    const ratio = metrics.cacheHitRatio;
+    if (typeof ratio === "number" && Number.isFinite(ratio)) {
+      const clamped = Math.max(0, Math.min(100, ratio * 100));
+      const label = `${clamped.toFixed(1)}%`;
+      const pctInt = clampInt(Math.trunc(clamped + 0.5));
+      full = `${colorize("Cache hit", colorMuted, config.color)} ${colorize(label, hitColor(pctInt), config.color)}`;
+      short = `${colorize("Cache", colorMuted, config.color)} ${colorize(label, hitColor(pctInt), config.color)}`;
+      bare = colorize(label, hitColor(pctInt), config.color);
+      single = short;
+    }
   }
-  const ttftVal = config.showTokenSpeed ? pos(metrics?.ttftSeconds) : 0;
+  const ttftVal = config.showTokenSpeed && config.showTtft ? pos(metrics?.ttftSeconds) : 0;
   const tpsVal = config.showTokenSpeed ? pos(metrics?.tokensPerSecond) : 0;
   const ttft = ttftVal > 0 ? colorize(`TTFT ${ttftVal.toFixed(1)}s`, colorMuted, config.color) : "";
   const speed = tpsVal > 0 ? colorize(`${tpsVal >= 10 ? Math.round(tpsVal) : tpsVal.toFixed(1)} tok/s`, colorCyan, config.color) : "";
   return { full, short, bare, single, ttft, speed };
+}
+
+function renderEnvSegment(env: WorkspaceEnv | null, config: Config): string {
+  if (!config.showEnv || !env) return "";
+  const parts: string[] = [];
+  if (env.ruleFiles > 0) parts.push(`${env.ruleFiles} ${env.ruleLabel}`);
+  if (env.mcpCount > 0) parts.push(`${env.mcpCount} MCPs`);
+  if (env.hookCount > 0) parts.push(`${env.hookCount} hooks`);
+  if (parts.length === 0) return "";
+  return colorize(parts.join(" │ "), colorMuted, config.color);
+}
+
+function renderEnvLine(env: WorkspaceEnv | null, config: Config, width: number, payload?: Payload): string {
+  const parts: string[] = [];
+  const envSeg = renderEnvSegment(env, config);
+  if (envSeg !== "") parts.push(envSeg);
+  if (config.showAgents && payload?.tool_confirmation_pending === true) {
+    parts.push(colorize("⚠ Confirm", colorYellow, config.color));
+  }
+  if (config.showAgents && typeof payload?.task_count === "number" && payload.task_count > 0) {
+    parts.push(colorize(`⚙ ${payload.task_count} bg`, colorMuted, config.color));
+  }
+  if (parts.length === 0) return "";
+  return fit(parts.join(colorize(" │ ", colorMuted, config.color)), width);
+}
+
+function packFlowLines(segments: string[], width: number): string[] {
+  const lines: string[] = [];
+  let current = "";
+  for (const seg of segments) {
+    if (!seg) continue;
+    if (current === "") {
+      current = fit(seg, width);
+      continue;
+    }
+    const candidate = `${current} │ ${seg}`;
+    if (visibleLen(candidate) <= width) {
+      current = candidate;
+    } else {
+      lines.push(current);
+      current = fit(seg, width);
+    }
+  }
+  if (current !== "") lines.push(current);
+  return lines;
+}
+
+function clipText(text: string, maxCols: number): string {
+  if (maxCols <= 0) return "";
+  if (visibleLen(text) <= maxCols) return text;
+  if (maxCols === 1) return "…";
+  return `${truncateColumns(text, maxCols - 1)}…`;
+}
+
+function renderToolsLines(activity: ActivitySnapshot | null, config: Config, width: number): string[] {
+  if (!config.showTools || !activity) return [];
+  const c = config.color;
+  const items: string[] = [];
+  const running = activity.runningTools;
+  const maxRunning = 2;
+  const targetCap = Math.max(8, Math.min(28, Math.floor(width * 0.4)));
+  for (const tool of running.slice(0, maxRunning)) {
+    const target = tool.target ? colorize(`: ${clipText(tool.target, targetCap)}`, colorMuted, c) : "";
+    items.push(`${colorize("◐", colorYellow, c)} ${colorize(tool.name, colorCyan, c)}${target}`);
+  }
+  if (running.length > maxRunning) {
+    items.push(colorize(`+${running.length - maxRunning} running`, colorYellow, c));
+  }
+  for (const done of activity.completedTools.slice(0, config.toolsMaxItems)) {
+    items.push(`${colorize("✓", colorGreen, c)} ${colorize(`${done.name} ×${done.count}`, colorMuted, c)}`);
+  }
+  if (items.length === 0) return [];
+
+  const sep = colorize(" │ ", colorMuted, c);
+  const lines: string[] = [];
+  let current = "";
+  for (const item of items) {
+    if (current === "") {
+      current = fit(item, width);
+      continue;
+    }
+    const candidate = `${current}${sep}${item}`;
+    if (visibleLen(candidate) <= width) {
+      current = candidate;
+    } else if (lines.length === 0) {
+      lines.push(current);
+      current = fit(item, width);
+    } else {
+      break;
+    }
+  }
+  if (current !== "") lines.push(current);
+  return lines;
+}
+
+function renderNamedListLine(
+  label: string,
+  names: readonly string[],
+  enabled: boolean,
+  config: Config,
+  width: number
+): string {
+  if (!enabled || names.length === 0) return "";
+  const c = config.color;
+  const prefix = `${colorize("✓", colorGreen, c)} ${colorize(`${label} (${names.length}):`, colorMuted, c)} `;
+  const avail = width - visibleLen(prefix);
+  if (avail <= 2) {
+    return fit(`${colorize("✓", colorGreen, c)} ${colorize(`${label} (${names.length})`, colorMuted, c)}`, width);
+  }
+  const joined = names.join(", ");
+  return `${prefix}${colorize(clipText(joined, avail), colorCyan, c)}`;
+}
+
+function formatSubagentModel(raw: string | undefined, payload: Payload): string {
+  const value = raw?.trim() || "";
+  if (value === "" || value === "inherit") {
+    const parent = payload.model?.display_name || payload.model?.id || "";
+    return parent ? shortModelName(parent, payload.model?.effort) : "";
+  }
+  const aliasMap = new Map<string, string>([
+    ["flash_lite", "Flash Lite"],
+    ["flash-lite", "Flash Lite"],
+    ["flash", "Flash"],
+    ["pro", "Pro"]
+  ]);
+  const aliased = aliasMap.get(value.toLowerCase());
+  if (aliased) return aliased;
+  if (/^[a-z0-9._-]+$/i.test(value) && value.includes("-")) {
+    const cleaned = value
+      .replace(/^(?:gemini|claude)-/i, "")
+      .split("-")
+      .filter(Boolean)
+      .map(part => {
+        const low = part.toLowerCase();
+        if (low === "medium") return "Med";
+        if (low === "xhigh") return "XHigh";
+        if (/^\d/.test(part)) return part;
+        return title(part);
+      })
+      .join(" ");
+    return shortModelName(cleaned);
+  }
+  return shortModelName(value);
+}
+
+function formatSubagentDuration(
+  startedAtMs: number | undefined,
+  endedAtMs: number | undefined,
+  status: SubagentStatus,
+  nowMs: number
+): string {
+  if (startedAtMs === undefined || !Number.isFinite(startedAtMs)) return "";
+  const end = status === "running" ? nowMs : (endedAtMs ?? nowMs);
+  const diffSec = Math.max(0, Math.round((end - startedAtMs) / 1000));
+  if (diffSec < 1) return "<1s";
+  if (diffSec < 60) return `${diffSec}s`;
+  if (diffSec < 3600) {
+    const mins = Math.floor(diffSec / 60);
+    const secs = diffSec % 60;
+    return secs > 0 ? `${mins}m${secs}s` : `${mins}m`;
+  }
+  const hrs = Math.floor(diffSec / 3600);
+  const mins = Math.floor((diffSec % 3600) / 60);
+  return mins > 0 ? `${hrs}h${mins}m` : `${hrs}h`;
+}
+
+function normalizeSubagentStatus(raw: unknown): SubagentStatus {
+  if (raw === "running" || raw === "completed" || raw === "failed") return raw;
+  return "completed";
+}
+
+function mergeSubagents(payload: Payload, activity: ActivitySnapshot | null, config: Config): SubagentActivity[] {
+  const fromTranscript = (activity?.subagents ?? []).map(s => ({ ...s }));
+  const visibleFromTranscript = config.toolsScope === "turn"
+    ? fromTranscript.filter(s => s.inCurrentTurn !== false || s.status === "running")
+    : fromTranscript;
+  if (!Array.isArray(payload.subagents) || payload.subagents.length === 0) {
+    return visibleFromTranscript;
+  }
+  const used = new Set<number>();
+  const merged: SubagentActivity[] = [];
+  for (const p of payload.subagents) {
+    if (!p || typeof p !== "object") continue;
+    const pId = sanitizeTitleText(p.conversation_id || p.id || "");
+    const pRole = sanitizeTitleText(p.role || "");
+    const pName = sanitizeTitleText(p.name || "");
+    const fallbackLabel = pRole || pName;
+    if (!fallbackLabel && !pId) continue;
+    const status = normalizeSubagentStatus(p.status);
+    let matchIdx = -1;
+    for (let i = 0; i < fromTranscript.length; i += 1) {
+      if (used.has(i)) continue;
+      const cand = fromTranscript[i];
+      if (pId && cand.id && cand.id === pId) {
+        matchIdx = i;
+        break;
+      }
+      if (pRole && cand.role.toLowerCase() === pRole.toLowerCase()) {
+        matchIdx = i;
+        break;
+      }
+      if (pName && (cand.role.toLowerCase() === pName.toLowerCase() || (cand.typeName && cand.typeName.toLowerCase() === pName.toLowerCase()))) {
+        matchIdx = i;
+        break;
+      }
+    }
+    if (matchIdx >= 0) {
+      used.add(matchIdx);
+      const matched = fromTranscript[matchIdx];
+      const payloadTitle = sanitizeTitleText(p.title || p.task || "");
+      merged.push({
+        ...matched,
+        title: payloadTitle || matched.title,
+        model: matched.model || sanitizeTitleText(p.model || "") || undefined,
+        status
+      });
+    } else {
+      const payloadTitle = sanitizeTitleText(p.title || p.task || "");
+      const titleText = payloadTitle
+        ? (pRole && !payloadTitle.toLowerCase().startsWith(pRole.toLowerCase()) ? `${pRole}: ${payloadTitle}` : payloadTitle)
+        : fallbackLabel;
+      merged.push({
+        id: pId || undefined,
+        role: fallbackLabel || "subagent",
+        title: titleText,
+        model: sanitizeTitleText(p.model || "") || undefined,
+        status
+      });
+    }
+  }
+  for (let i = 0; i < fromTranscript.length; i += 1) {
+    if (used.has(i)) continue;
+    const cand = fromTranscript[i];
+    if (config.toolsScope === "session" || cand.inCurrentTurn !== false || cand.status === "running") {
+      merged.push(cand);
+    }
+  }
+  return merged;
+}
+
+function renderSubagentLine(
+  sub: SubagentActivity,
+  payload: Payload,
+  config: Config,
+  width: number,
+  nowMs: number
+): string {
+  const c = config.color;
+  const marker = sub.status === "running"
+    ? colorize("◐", colorYellow, c)
+    : sub.status === "failed"
+      ? colorize("✗", colorRed, c)
+      : colorize("✓", colorGreen, c);
+  const titleColor = sub.status === "running"
+    ? colorCyan
+    : sub.status === "failed"
+      ? colorRed
+      : colorMuted;
+  const prefix = `${marker}${colorize("Agent:", colorMuted, c)}`;
+  const sep = colorize("|", colorMuted, c);
+
+  const modelLabel = formatSubagentModel(sub.model, payload);
+  const durLabel = formatSubagentDuration(sub.startedAtMs, sub.endedAtMs, sub.status, nowMs);
+  const tokLabel = typeof sub.totalTokens === "number" && Number.isFinite(sub.totalTokens) && sub.totalTokens > 0
+    ? formatTokens(sub.totalTokens)
+    : "";
+
+  const metaParts: string[] = [];
+  if (modelLabel) metaParts.push(colorize(modelLabel, colorBlue, c));
+  if (durLabel) metaParts.push(colorize(durLabel, colorMuted, c));
+  if (tokLabel) metaParts.push(colorize(tokLabel, colorMuted, c));
+
+  const minTitleCols = 8;
+  while (metaParts.length > 0) {
+    const suffix = `${sep}${metaParts.join(sep)}`;
+    const avail = width - visibleLen(prefix) - visibleLen(suffix);
+    if (avail >= minTitleCols) {
+      return `${prefix}${colorize(clipText(sub.title, avail), titleColor, c)}${suffix}`;
+    }
+    metaParts.pop();
+  }
+  const avail = Math.max(4, width - visibleLen(prefix));
+  return fit(`${prefix}${colorize(clipText(sub.title, avail), titleColor, c)}`, width);
+}
+
+function renderAgentsLines(
+  payload: Payload,
+  activity: ActivitySnapshot | null,
+  config: Config,
+  width: number,
+  now: Date
+): string[] {
+  if (!config.showAgents) return [];
+  const lines: string[] = [];
+  const subagents = mergeSubagents(payload, activity, config);
+  const nowMs = now.getTime();
+  for (const sub of subagents) {
+    lines.push(renderSubagentLine(sub, payload, config, width, nowMs));
+  }
+  return lines;
+}
+
+function renderTodoLines(
+  activity: ActivitySnapshot | null,
+  config: Config,
+  width: number
+): string[] {
+  if (!config.showTodos || !activity?.steps || activity.steps.items.length === 0) return [];
+  const c = config.color;
+  const lines: string[] = [];
+  for (let i = 0; i < activity.steps.items.length; i += 1) {
+    const item = activity.steps.items[i];
+    const num = `${i + 1}. `;
+    let marker: string;
+    let textColor: string;
+    if (item.status === "done") {
+      marker = colorize("✓", colorGreen, c);
+      textColor = colorMuted;
+    } else if (item.status === "in_progress") {
+      marker = colorize("◐", colorYellow, c);
+      textColor = colorCyan;
+    } else if (item.status === "failed") {
+      marker = colorize("✗", colorRed, c);
+      textColor = colorRed;
+    } else if (item.status === "skipped") {
+      marker = colorize("⊘", colorMuted, c);
+      textColor = colorMuted;
+    } else {
+      marker = colorize("○", colorMuted, c);
+      textColor = colorMuted;
+    }
+    const prefix = `${marker} `;
+    const avail = Math.max(4, width - visibleLen(prefix));
+    const body = clipText(`${num}${item.title}`, avail);
+    lines.push(`${prefix}${colorize(body, textColor, c)}`);
+  }
+  return lines;
 }
 
 function hitColor(pct: number): string {
@@ -366,6 +818,12 @@ function renderTokenLine(metrics: TokenMetrics | null, config: Config, width: nu
 }
 
 function renderModelSegment(shortModel: string, rawPlan: string, config: Config): string {
+  if (!config.showPlan) {
+    if (config.showModel && shortModel !== "") {
+      return `${withIcon(config, " ", "")}${shortModel}`;
+    }
+    return "";
+  }
   const trimmed = rawPlan.trim();
   const knownTier = trimmed.match(/^(?:Google AI\s+)?(Pro|Ultra|Free)$/i);
   const plan = knownTier ? title(knownTier[1]) : "Plan ?";

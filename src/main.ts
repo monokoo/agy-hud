@@ -20,6 +20,8 @@ import {
   titlesDir
 } from "./summary";
 import { collectTokenMetrics, SqliteModule, TokenMetrics } from "./tokenMetrics";
+import { collectActivity, ActivitySnapshot } from "./activity";
+import { collectWorkspaceEnv, WorkspaceEnv } from "./workspaceEnv";
 import { DoctorDeps, collectDoctorReport, formatDoctorReport } from "./doctor";
 
 export const version = "0.1.21";
@@ -102,11 +104,39 @@ export function renderStatusline(
       source: cfg.titleSource
     });
   }
+  let workspaceEnv: WorkspaceEnv | null = null;
+  if (cfg.showEnv || cfg.showMcps) {
+    try {
+      const cwd = payload.cwd || payload.workspace?.current_dir || payload.workspace?.project_dir || "";
+      workspaceEnv = collectWorkspaceEnv({
+        cwd: cwd || undefined,
+        homedir: summaryDeps.homedir
+      });
+    } catch {
+      workspaceEnv = null;
+    }
+  }
+  let activity: ActivitySnapshot | null = null;
+  if (cfg.showTools || cfg.showSkills || cfg.showMcps || cfg.showTodos || cfg.showAgents) {
+    try {
+      activity = collectActivity(payload.conversation_id, {
+        homedir: summaryDeps.homedir,
+        brainDir: summaryDeps.brainDir,
+        agentState: payload.agent_state,
+        knownMcpServers: workspaceEnv?.mcpNames,
+        toolsScope: cfg.toolsScope
+      });
+    } catch {
+      activity = null;
+    }
+  }
   try {
     return render(payload, {
       config: cfg,
       quota: cache,
       tokenMetrics,
+      workspaceEnv,
+      activity,
       gitBranch: branch,
       resolvedTitle
     });
@@ -398,10 +428,10 @@ export async function runCli(args: string[], deps: CliDeps = {}): Promise<number
     // Passing the stale flag on would spawn a second probe for damage that no longer exists.
     triggerBackgroundRefreshIfNeeded(cachePath, displayCache, payload, primaryUnloadable && !refreshed, cliVersion, probeRejected);
     let tokenMetrics: TokenMetrics | null = null;
-    if (cfg.showTokens || cfg.showTokenSpeed) {
+    if (cfg.showTokens || cfg.showTokenSpeed || cfg.showCacheHit) {
       try {
         tokenMetrics = collectTokenMetrics(payload, {
-          includeCounts: cfg.showTokens,
+          includeCounts: cfg.showTokens || cfg.showCacheHit,
           includeSpeed: cfg.showTokenSpeed,
           homedir: deps.tokenMetricsHomedir,
           conversationsDir: deps.tokenMetricsConversationsDir,
