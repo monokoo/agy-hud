@@ -119,12 +119,18 @@ export function renderStatusline(
   let activity: ActivitySnapshot | null = null;
   if (cfg.showTools || cfg.showSkills || cfg.showMcps || cfg.showTodos || cfg.showAgents) {
     try {
+      const runningSubagentNames = Array.isArray(payload.subagents)
+        ? payload.subagents
+            .filter(s => s && s.status === "running")
+            .flatMap(s => [s.role, s.name].filter((v): v is string => typeof v === "string" && v.trim() !== ""))
+        : [];
       activity = collectActivity(payload.conversation_id, {
         homedir: summaryDeps.homedir,
         brainDir: summaryDeps.brainDir,
         agentState: payload.agent_state,
         knownMcpServers: workspaceEnv?.mcpNames,
-        toolsScope: cfg.toolsScope
+        toolsScope: cfg.toolsScope,
+        runningSubagentNames
       });
     } catch {
       activity = null;

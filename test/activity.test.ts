@@ -216,7 +216,7 @@ test("collectActivity enriches subagent title, model, duration, and token usage 
   );
 
   try {
-    const snap = collectActivity(parentId, { brainDir: dir, agentState: "idle" });
+    const snap = collectActivity(parentId, { brainDir: dir, agentState: "tool_use" });
     assert.ok(snap);
     assert.equal(snap.subagents.length, 1);
     const sub = snap.subagents[0];
@@ -227,6 +227,11 @@ test("collectActivity enriches subagent title, model, duration, and token usage 
     assert.equal(sub.totalTokens, 5060 + 42 + 3452 + 2022 + 63);
     assert.equal(sub.startedAtMs, Date.parse("2026-12-04T18:11:12Z"));
     assert.equal(sub.endedAtMs, Date.parse("2026-12-04T18:11:15Z"));
+
+    // On idle, completed subagents are hidden so their transcripts must not be opened.
+    const idleSnap = collectActivity(parentId, { brainDir: dir, agentState: "idle" });
+    assert.ok(idleSnap);
+    assert.equal(idleSnap.subagents[0].totalTokens, undefined);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

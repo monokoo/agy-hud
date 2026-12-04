@@ -59,6 +59,7 @@ export interface CollectActivityOptions {
   agentState?: string;
   knownMcpServers?: string[];
   toolsScope?: ToolsScope;
+  runningSubagentNames?: readonly string[];
   maxBytes?: number;
 }
 
@@ -622,8 +623,20 @@ export function collectActivity(conversationId: unknown, opts: CollectActivityOp
     knownMcpServers: opts.knownMcpServers,
     toolsScope: opts.toolsScope
   });
+  const normalizedState = typeof opts.agentState === "string" ? opts.agentState.toLowerCase() : "";
+  const isIdle = normalizedState === "idle" || normalizedState === "error";
+  const toolsScope: ToolsScope = opts.toolsScope ?? "turn";
+  const runningNames = new Set((opts.runningSubagentNames ?? []).map(n => n.toLowerCase()));
+
   for (const sub of snapshot.subagents) {
     if (!sub.id) continue;
+    const isRunning =
+      sub.status === "running" ||
+      runningNames.has(sub.role.toLowerCase()) ||
+      (sub.typeName !== undefined && runningNames.has(sub.typeName.toLowerCase()));
+    if (!isRunning && (isIdle || (toolsScope === "turn" && sub.inCurrentTurn === false))) {
+      continue;
+    }
     const subPath = resolveTranscriptPath(sub.id, opts.homedir, opts.brainDir);
     if (!subPath) continue;
     const subText = readTailText(subPath, subagentMaxBytes);

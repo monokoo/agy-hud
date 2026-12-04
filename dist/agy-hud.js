@@ -2951,8 +2951,16 @@ function collectActivity(conversationId, opts = {}) {
     knownMcpServers: opts.knownMcpServers,
     toolsScope: opts.toolsScope
   });
+  const normalizedState = typeof opts.agentState === "string" ? opts.agentState.toLowerCase() : "";
+  const isIdle = normalizedState === "idle" || normalizedState === "error";
+  const toolsScope = opts.toolsScope ?? "turn";
+  const runningNames = new Set((opts.runningSubagentNames ?? []).map((n) => n.toLowerCase()));
   for (const sub of snapshot.subagents) {
     if (!sub.id) continue;
+    const isRunning = sub.status === "running" || runningNames.has(sub.role.toLowerCase()) || sub.typeName !== void 0 && runningNames.has(sub.typeName.toLowerCase());
+    if (!isRunning && (isIdle || toolsScope === "turn" && sub.inCurrentTurn === false)) {
+      continue;
+    }
     const subPath = resolveTranscriptPath(sub.id, opts.homedir, opts.brainDir);
     if (!subPath) continue;
     const subText = readTailText(subPath, subagentMaxBytes);
@@ -3585,12 +3593,14 @@ function renderStatusline(input, cfg = defaultConfig(), cache = null, tokenMetri
   let activity = null;
   if (cfg.showTools || cfg.showSkills || cfg.showMcps || cfg.showTodos || cfg.showAgents) {
     try {
+      const runningSubagentNames = Array.isArray(payload.subagents) ? payload.subagents.filter((s) => s && s.status === "running").flatMap((s) => [s.role, s.name].filter((v) => typeof v === "string" && v.trim() !== "")) : [];
       activity = collectActivity(payload.conversation_id, {
         homedir: summaryDeps.homedir,
         brainDir: summaryDeps.brainDir,
         agentState: payload.agent_state,
         knownMcpServers: workspaceEnv?.mcpNames,
-        toolsScope: cfg.toolsScope
+        toolsScope: cfg.toolsScope,
+        runningSubagentNames
       });
     } catch {
       activity = null;
