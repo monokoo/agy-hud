@@ -569,7 +569,7 @@ export function parseTranscriptActivity(
     completedInBatch = 0;
   }
 
-  const normalizedState = (opts.agentState ?? "").toLowerCase();
+  const normalizedState = typeof opts.agentState === "string" ? opts.agentState.toLowerCase() : "";
   const isIdle = normalizedState === "idle" || normalizedState === "error";
   const runningTools: RunningTool[] = [];
 

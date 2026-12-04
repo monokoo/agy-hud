@@ -290,17 +290,59 @@ test("subagent line starts with Agent: and dynamically truncates title to fit sc
   assert.ok(agentLine.length <= 66, agentLine);
 });
 
-test("completed subagent from an earlier turn still matches full title, model, duration, and tokens when present in payload.subagents", () => {
+test("hides completed subagents when idle or from earlier turns, while keeping running and current-turn ones", () => {
   const config = {
     ...defaultConfig(),
     color: false,
     showAgents: true,
     toolsScope: "turn" as const
   };
-  const out = strip(render(
+  const earlierCompleted = {
+    id: "sub-old",
+    role: "Package Version Reader",
+    typeName: "research",
+    title: "Package Version Reader: Read package.json and return version",
+    status: "completed" as const,
+    model: "gemini-3.5-flash-lite",
+    startedAtMs: Date.parse("2026-12-04T18:11:12Z"),
+    endedAtMs: Date.parse("2026-12-04T18:11:15Z"),
+    totalTokens: 16250,
+    inCurrentTurn: false
+  };
+  const currentCompleted = {
+    id: "sub-now",
+    role: "Code Analyzer",
+    typeName: "research",
+    title: "Code Analyzer: Inspect statusline.ts",
+    status: "completed" as const,
+    model: "gemini-3.5-flash-lite",
+    startedAtMs: Date.parse("2026-12-04T18:12:00Z"),
+    endedAtMs: Date.parse("2026-12-04T18:12:04Z"),
+    totalTokens: 9400,
+    inCurrentTurn: true
+  };
+  const stillRunning = {
+    id: "sub-run",
+    role: "Test Runner",
+    typeName: "self",
+    title: "Test Runner: Run full regression suite",
+    status: "running" as const,
+    model: "gemini-4-neon-high",
+    startedAtMs: Date.parse("2026-12-04T18:12:00Z"),
+    totalTokens: 12000,
+    inCurrentTurn: true
+  };
+
+  // Active turn with tools_scope=turn: shows current-turn completed + running, hides earlier-turn completed.
+  const activeTurn = strip(render(
     basePayload({
+      agent_state: "tool_use",
       terminal_width: 120,
-      subagents: [{ name: "research", role: "Package Version Reader", status: "completed" }]
+      subagents: [
+        { name: "research", role: "Package Version Reader", status: "completed" },
+        { name: "research", role: "Code Analyzer", status: "completed" },
+        { name: "self", role: "Test Runner", status: "running" }
+      ]
     }),
     {
       config,
@@ -310,25 +352,59 @@ test("completed subagent from an earlier turn still matches full title, model, d
         skills: [],
         mcps: [],
         steps: null,
-        subagents: [
-          {
-            id: "sub-1",
-            role: "Package Version Reader",
-            typeName: "research",
-            title: "Package Version Reader: Read package.json and return version",
-            status: "completed",
-            model: "gemini-3.5-flash-lite",
-            startedAtMs: Date.parse("2026-12-04T18:11:12Z"),
-            endedAtMs: Date.parse("2026-12-04T18:11:15Z"),
-            totalTokens: 16250,
-            inCurrentTurn: false
-          }
-        ]
+        subagents: [earlierCompleted, currentCompleted, stillRunning]
+      },
+      now: new Date("2026-12-04T18:12:10Z")
+    }
+  ));
+  assert.ok(!activeTurn.includes("Package Version Reader"), activeTurn);
+  assert.ok(activeTurn.includes("✓Agent:Code Analyzer: Inspect statusline.ts|3.5 Flash Lite|4s|9.4k"), activeTurn);
+  assert.ok(activeTurn.includes("◐Agent:Test Runner: Run full regression suite|4 Neon High|10s|12k"), activeTurn);
+
+  // Idle state: hides all completed subagents, keeps only still-running ones.
+  const idleWithRunning = strip(render(
+    basePayload({
+      agent_state: "idle",
+      terminal_width: 120,
+      subagents: [
+        { name: "research", role: "Code Analyzer", status: "completed" },
+        { name: "self", role: "Test Runner", status: "running" }
+      ]
+    }),
+    {
+      config,
+      activity: {
+        runningTools: [],
+        completedTools: [],
+        skills: [],
+        mcps: [],
+        steps: null,
+        subagents: [currentCompleted, stillRunning]
+      },
+      now: new Date("2026-12-04T18:12:10Z")
+    }
+  ));
+  assert.ok(!idleWithRunning.includes("Code Analyzer"), idleWithRunning);
+  assert.ok(idleWithRunning.includes("◐Agent:Test Runner"), idleWithRunning);
+
+  // Idle state with only completed subagents: zero Agent lines rendered.
+  const idleAllDone = strip(render(
+    basePayload({
+      agent_state: "idle",
+      terminal_width: 120,
+      subagents: [{ name: "research", role: "Code Analyzer", status: "completed" }]
+    }),
+    {
+      config,
+      activity: {
+        runningTools: [],
+        completedTools: [],
+        skills: [],
+        mcps: [],
+        steps: null,
+        subagents: [currentCompleted]
       }
     }
   ));
-  assert.ok(
-    out.includes("✓Agent:Package Version Reader: Read package.json and return version|3.5 Flash Lite|3s|16k"),
-    out
-  );
+  assert.ok(!idleAllDone.includes("Agent:"), idleAllDone);
 });

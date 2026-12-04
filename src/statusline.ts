@@ -625,13 +625,21 @@ function normalizeSubagentStatus(raw: unknown): SubagentStatus {
   return "completed";
 }
 
+function filterVisibleSubagents(subagents: SubagentActivity[], payload: Payload, config: Config): SubagentActivity[] {
+  const normalizedState = typeof payload.agent_state === "string" ? payload.agent_state.toLowerCase() : "";
+  const isIdle = normalizedState === "idle" || normalizedState === "error";
+  return subagents.filter(s => {
+    if (s.status === "running") return true;
+    if (isIdle) return false;
+    if (config.toolsScope === "turn" && s.inCurrentTurn === false) return false;
+    return true;
+  });
+}
+
 function mergeSubagents(payload: Payload, activity: ActivitySnapshot | null, config: Config): SubagentActivity[] {
   const fromTranscript = (activity?.subagents ?? []).map(s => ({ ...s }));
-  const visibleFromTranscript = config.toolsScope === "turn"
-    ? fromTranscript.filter(s => s.inCurrentTurn !== false || s.status === "running")
-    : fromTranscript;
   if (!Array.isArray(payload.subagents) || payload.subagents.length === 0) {
-    return visibleFromTranscript;
+    return filterVisibleSubagents(fromTranscript, payload, config);
   }
   const used = new Set<number>();
   const merged: SubagentActivity[] = [];
@@ -686,12 +694,9 @@ function mergeSubagents(payload: Payload, activity: ActivitySnapshot | null, con
   }
   for (let i = 0; i < fromTranscript.length; i += 1) {
     if (used.has(i)) continue;
-    const cand = fromTranscript[i];
-    if (config.toolsScope === "session" || cand.inCurrentTurn !== false || cand.status === "running") {
-      merged.push(cand);
-    }
+    merged.push(fromTranscript[i]);
   }
-  return merged;
+  return filterVisibleSubagents(merged, payload, config);
 }
 
 function renderSubagentLine(

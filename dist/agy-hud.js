@@ -1612,11 +1612,20 @@ function normalizeSubagentStatus(raw) {
   if (raw === "running" || raw === "completed" || raw === "failed") return raw;
   return "completed";
 }
+function filterVisibleSubagents(subagents, payload, config) {
+  const normalizedState = typeof payload.agent_state === "string" ? payload.agent_state.toLowerCase() : "";
+  const isIdle = normalizedState === "idle" || normalizedState === "error";
+  return subagents.filter((s) => {
+    if (s.status === "running") return true;
+    if (isIdle) return false;
+    if (config.toolsScope === "turn" && s.inCurrentTurn === false) return false;
+    return true;
+  });
+}
 function mergeSubagents(payload, activity, config) {
   const fromTranscript = (activity?.subagents ?? []).map((s) => ({ ...s }));
-  const visibleFromTranscript = config.toolsScope === "turn" ? fromTranscript.filter((s) => s.inCurrentTurn !== false || s.status === "running") : fromTranscript;
   if (!Array.isArray(payload.subagents) || payload.subagents.length === 0) {
-    return visibleFromTranscript;
+    return filterVisibleSubagents(fromTranscript, payload, config);
   }
   const used = /* @__PURE__ */ new Set();
   const merged = [];
@@ -1669,12 +1678,9 @@ function mergeSubagents(payload, activity, config) {
   }
   for (let i = 0; i < fromTranscript.length; i += 1) {
     if (used.has(i)) continue;
-    const cand = fromTranscript[i];
-    if (config.toolsScope === "session" || cand.inCurrentTurn !== false || cand.status === "running") {
-      merged.push(cand);
-    }
+    merged.push(fromTranscript[i]);
   }
-  return merged;
+  return filterVisibleSubagents(merged, payload, config);
 }
 function renderSubagentLine(sub, payload, config, width, nowMs) {
   const c = config.color;
@@ -2903,7 +2909,7 @@ function parseTranscriptActivity(text, opts = {}) {
     pendingBatch = batch;
     completedInBatch = 0;
   }
-  const normalizedState = (opts.agentState ?? "").toLowerCase();
+  const normalizedState = typeof opts.agentState === "string" ? opts.agentState.toLowerCase() : "";
   const isIdle = normalizedState === "idle" || normalizedState === "error";
   const runningTools = [];
   if (isIdle) {
