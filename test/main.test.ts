@@ -1387,6 +1387,31 @@ test("a recorded rejection sends quota refresh straight to /usage, but only for 
   assert.deepEqual((await runQuotaRefresh(fixture, [], { ok: true, message: "refreshed" })).calls, { loopback: 1, usage: 0 });
 });
 
+test("coexisting CLI versions keep all recorded auth rejections without ping-ponging", async () => {
+  const fixture = homeFixture();
+  writeAuthRejected(fixture, "1.5.22");
+
+  // Newer CLI version probes once and records itself alongside the older version.
+  assert.deepEqual((await runQuotaRefresh(fixture, ["--cli-version", "1.5.23"], rejected)).calls, { loopback: 1, usage: 1 });
+  const marker = readMarker(fixture);
+  assert.equal(marker.cliVersion, "1.5.23");
+  assert.deepEqual(marker.cliVersions, ["1.5.22", "1.5.23"]);
+
+  // Both versions now skip loopback probes without overwriting each other.
+  assert.deepEqual((await runQuotaRefresh(fixture, ["--cli-version", "1.5.22"], rejected)).calls, { loopback: 0, usage: 1 });
+  assert.deepEqual((await runQuotaRefresh(fixture, ["--cli-version", "1.5.23"], rejected)).calls, { loopback: 0, usage: 1 });
+
+  // /usage failure backoff for the older version preserves the full version list.
+  assert.equal((await runQuotaRefresh(fixture, ["--cli-version", "1.5.22"], rejected, usageFail)).code, 2);
+  const backedOff = readMarker(fixture);
+  assert.equal(backedOff.usageFailures, 1);
+  assert.deepEqual(backedOff.cliVersions, ["1.5.22", "1.5.23"]);
+
+  // A brand-new unseen CLI version still retries loopback once.
+  assert.deepEqual((await runQuotaRefresh(fixture, ["--cli-version", "1.5.24"], rejected)).calls, { loopback: 1, usage: 1 });
+  assert.deepEqual(readMarker(fixture).cliVersions, ["1.5.22", "1.5.23", "1.5.24"]);
+});
+
 test("a loopback failure other than a rejection does not fall back to /usage", async () => {
   const fixture = homeFixture();
   const result = await runQuotaRefresh(fixture, ["--cli-version", "1.1.26"], { ok: false, message: "No running language_server or agy quota server found." });

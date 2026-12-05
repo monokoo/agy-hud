@@ -426,14 +426,15 @@ export async function runCli(args: string[], deps: CliDeps = {}): Promise<number
     const cliVersion = safeCliVersion(payload?.version);
     // Loopback is refused for this CLI version, so quota comes from background /usage runs instead.
     const probeRejected = authRejectedFor(cachePath, cliVersion);
+    const budgetMs = deps.sameFrameRefreshBudgetMs ?? sameFrameRefreshBudgetMs;
     const [displayCache, refreshed] = await refreshQuotaBeforeRenderIfNeeded(
       cachePath,
       ok ? cache : null,
       payload,
-      deps.refreshQuota ?? ((cachePath, signal) => refreshQuota(cachePath, undefined, signal)),
+      deps.refreshQuota ?? ((cachePath, signal) => refreshQuota(cachePath, undefined, signal, budgetMs)),
       cliVersion,
       probeRejected,
-      deps.sameFrameRefreshBudgetMs ?? sameFrameRefreshBudgetMs
+      budgetMs
     );
     // A same-frame refresh already rewrote the write path, so a corrupt primary is repaired by now.
     // Passing the stale flag on would spawn a second probe for damage that no longer exists.
@@ -996,12 +997,48 @@ function authRejectedPath(cachePath: string): string {
   return cachePath === "" ? "" : `${cachePath}.auth-rejected.json`;
 }
 
+const maxTrackedRejectedVersions = 16;
+
 interface RejectionMarker {
   cliVersion: string;
+  // All CLI versions known to refuse loopback probes on this machine, so terminals running
+  // different CLI versions (e.g. an older long-lived session alongside an upgraded one) do not
+  // overwrite each other and re-trigger synchronous same-frame loopback discovery on every turn.
+  cliVersions?: string[];
   rejectedAt: string;
   // Consecutive /usage failures and when the next run may start.
   usageFailures?: number;
   usageRetryAt?: string;
+}
+
+function normalizeRejectedVersions(primary: string, rawList: unknown): string[] | undefined {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  if (Array.isArray(rawList)) {
+    for (const item of rawList) {
+      const safe = safeCliVersion(item);
+      if (safe !== "" && !seen.has(safe)) {
+        seen.add(safe);
+        out.push(safe);
+      }
+    }
+  }
+  const safePrimary = safeCliVersion(primary);
+  if (safePrimary !== "" && !seen.has(safePrimary)) {
+    seen.add(safePrimary);
+    out.push(safePrimary);
+  }
+  if (out.length <= 1) {
+    return undefined;
+  }
+  return out.slice(-maxTrackedRejectedVersions);
+}
+
+function markerHasVersion(marker: RejectionMarker | null, cliVersion: string): boolean {
+  if (!marker || cliVersion === "") {
+    return false;
+  }
+  return marker.cliVersion === cliVersion || (marker.cliVersions?.includes(cliVersion) ?? false);
 }
 
 function readRejectionMarker(cachePath: string): RejectionMarker | null {
@@ -1014,8 +1051,10 @@ function readRejectionMarker(cachePath: string): RejectionMarker | null {
     if (typeof marker.cliVersion !== "string") {
       return null;
     }
+    const cliVersions = normalizeRejectedVersions(marker.cliVersion, marker.cliVersions);
     return {
       cliVersion: marker.cliVersion,
+      ...(cliVersions ? { cliVersions } : {}),
       rejectedAt: typeof marker.rejectedAt === "string" ? marker.rejectedAt : "",
       usageFailures: Number.isInteger(marker.usageFailures) && (marker.usageFailures ?? 0) > 0 ? marker.usageFailures : undefined,
       usageRetryAt: typeof marker.usageRetryAt === "string" ? marker.usageRetryAt : undefined
@@ -1032,7 +1071,7 @@ function writeRejectionMarker(cachePath: string, marker: RejectionMarker): void 
 }
 
 function authRejectedFor(cachePath: string, cliVersion: string): boolean {
-  return cliVersion !== "" && readRejectionMarker(cachePath)?.cliVersion === cliVersion;
+  return markerHasVersion(readRejectionMarker(cachePath), cliVersion);
 }
 
 function recordAuthRejection(cachePath: string, result: RefreshResult, cliVersion: string): void {
@@ -1042,8 +1081,18 @@ function recordAuthRejection(cachePath: string, result: RefreshResult, cliVersio
   try {
     if (result.ok) {
       fs.rmSync(authRejectedPath(cachePath), { force: true });
-    } else if (result.authRejected && cliVersion !== "" && !authRejectedFor(cachePath, cliVersion)) {
-      writeRejectionMarker(cachePath, { cliVersion, rejectedAt: new Date().toISOString() });
+    } else if (result.authRejected && cliVersion !== "") {
+      const prev = readRejectionMarker(cachePath);
+      if (markerHasVersion(prev, cliVersion)) {
+        return;
+      }
+      const existing = prev ? (prev.cliVersions ?? [prev.cliVersion]) : [];
+      const cliVersions = normalizeRejectedVersions(cliVersion, [...existing, cliVersion]);
+      writeRejectionMarker(cachePath, {
+        cliVersion,
+        ...(cliVersions ? { cliVersions } : {}),
+        rejectedAt: new Date().toISOString()
+      });
     }
   } catch {
     // Losing the marker only costs another loopback probe; it can never suppress a refresh wrongly.
@@ -1053,12 +1102,16 @@ function recordAuthRejection(cachePath: string, result: RefreshResult, cliVersio
 // Backs /usage off after a failure: 60 s, doubling to a 10-minute cap. A success clears it.
 function recordUsageOutcome(cachePath: string, cliVersion: string, ok: boolean): void {
   const marker = readRejectionMarker(cachePath);
-  if (!marker || cliVersion === "" || marker.cliVersion !== cliVersion) {
+  if (!marker || cliVersion === "" || !markerHasVersion(marker, cliVersion)) {
     return;
   }
   try {
     if (ok) {
-      writeRejectionMarker(cachePath, { cliVersion: marker.cliVersion, rejectedAt: marker.rejectedAt });
+      writeRejectionMarker(cachePath, {
+        cliVersion: marker.cliVersion,
+        ...(marker.cliVersions ? { cliVersions: marker.cliVersions } : {}),
+        rejectedAt: marker.rejectedAt
+      });
       return;
     }
     const failures = (marker.usageFailures ?? 0) + 1;

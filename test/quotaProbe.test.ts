@@ -719,3 +719,42 @@ test("a hanging lsof is cut off instead of blocking the refresh", { skip: proces
     assert.ok(elapsed < 3000, `took ${Math.round(elapsed)} ms`);
   });
 });
+
+test("refreshQuota enforces wall-clock budget across synchronous candidates and defers processIdentity until quota succeeds", async () => {
+  const { runtime, calls } = hintRuntime();
+  let identityCalls = 0;
+  runtime.ps = () => [
+    "user 101 0.0 /opt/bin/agy",
+    "user 102 0.0 /opt/bin/agy",
+    "user 103 0.0 /opt/bin/agy",
+    "user 104 0.0 /opt/bin/agy",
+    "user 105 0.0 /opt/bin/agy"
+  ].join("\n");
+  runtime.processIdentity = () => {
+    identityCalls += 1;
+    return "Tue May 19 12:00:00 2026 /opt/bin/agy";
+  };
+  const lsofTimeouts: Array<number | undefined> = [];
+  runtime.lsof = (pid: string, timeoutMs?: number) => {
+    calls.lsof += 1;
+    lsofTimeouts.push(timeoutMs);
+    // Simulate a slow synchronous lsof (~110 ms each) blocking the event loop.
+    const end = performance.now() + 110;
+    while (performance.now() < end) {
+      // busy-wait to mimic blocking execFileSync
+    }
+    return `agy ${pid} user 9u IPv4 0 TCP 127.0.0.1:${pid}0 (LISTEN)`;
+  };
+  runtime.request = async () => probeAuthRejected;
+
+  const started = performance.now();
+  const result = await refreshQuota("/tmp/quota-budget-test.json", runtime, undefined, 250);
+  const elapsed = performance.now() - started;
+
+  assert.equal(result.ok, false);
+  assert.notEqual(result.authRejected, true);
+  assert.ok(calls.lsof <= 2, `expected budget cutoff after <= 2 candidates, saw ${calls.lsof}`);
+  assert.equal(identityCalls, 0, "processIdentity must not run for candidates that never return quota");
+  assert.ok(lsofTimeouts.every(t => t !== undefined && t <= 250), `unexpected timeouts: ${JSON.stringify(lsofTimeouts)}`);
+  assert.ok(elapsed < 600, `took ${Math.round(elapsed)} ms`);
+});

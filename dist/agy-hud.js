@@ -432,9 +432,24 @@ function buildQuotaCache(rawResponse, now) {
   lines.push("=====================");
   return { cache, summary: lines.join("\n") };
 }
-async function refreshQuota(cachePath, runtime = defaultRuntime(), signal) {
+async function refreshQuota(cachePath, runtime = defaultRuntime(), signal, budgetMs) {
   const aborted = { ok: false, message: "Quota refresh aborted." };
-  if (signal?.aborted) return aborted;
+  const deadlineMs = budgetMs !== void 0 && Number.isFinite(budgetMs) && budgetMs > 0 ? performance.now() + budgetMs : void 0;
+  const remainingMs = () => deadlineMs === void 0 ? void 0 : Math.max(0, Math.floor(deadlineMs - performance.now()));
+  const budgetExpired = (minWorkMs = 0) => {
+    if (signal?.aborted) return true;
+    const rem = remainingMs();
+    return rem !== void 0 && rem <= minWorkMs;
+  };
+  const commandLimitMs = () => {
+    const rem = remainingMs();
+    return rem === void 0 ? void 0 : Math.min(discoveryCommandTimeoutMs, rem);
+  };
+  const requestLimitMs = () => {
+    const rem = remainingMs();
+    return rem === void 0 ? void 0 : Math.min(loopbackRequestTimeoutMs, rem);
+  };
+  if (budgetExpired()) return aborted;
   if ((runtime.platform ?? process.platform) === "win32") {
     return {
       ok: false,
@@ -442,21 +457,24 @@ async function refreshQuota(cachePath, runtime = defaultRuntime(), signal) {
       message: "Loopback quota discovery needs ps and lsof, which Windows does not have, so quota comes from agy /usage."
     };
   }
-  const hint = loadServerHint(cachePath, runtime);
-  if (signal?.aborted) return aborted;
+  const hint = loadServerHint(cachePath, runtime, commandLimitMs());
+  if (budgetExpired()) return aborted;
   if (hint) {
-    const raw = await tryRequest(runtime, hint.port, "", signal);
-    if (signal?.aborted) return aborted;
+    const raw = await tryRequest(runtime, hint.port, "", signal, requestLimitMs());
+    if (budgetExpired()) return aborted;
     const built = buildQuotaCache(raw, runtime.now());
     if (built) return saveQuotaCache(cachePath, built, runtime);
     saveServerHint(cachePath, null, runtime);
   }
+  if (budgetExpired(50)) return aborted;
   let psOutput;
   try {
-    psOutput = runtime.ps();
+    psOutput = runtime.ps(commandLimitMs());
   } catch (error) {
+    if (budgetExpired()) return aborted;
     return { ok: false, message: `Could not list running processes: ${error instanceof Error ? error.message : String(error)}` };
   }
+  if (budgetExpired()) return aborted;
   const languageServer = parseLanguageServerInfo(psOutput);
   const candidates = [...parseAgyServerInfos(psOutput), ...languageServer ? [languageServer] : []];
   if (candidates.length === 0) {
@@ -466,21 +484,21 @@ async function refreshQuota(cachePath, runtime = defaultRuntime(), signal) {
   let sawResponse = false;
   let sawAuthRejection = false;
   for (const info of candidates) {
-    if (signal?.aborted) return aborted;
-    const identity = info.kind === "agy" ? processIdentity(runtime, info.pid) : null;
+    if (budgetExpired(50)) return aborted;
     let ports;
     try {
-      ports = parseListeningPorts(runtime.lsof(info.pid));
+      ports = parseListeningPorts(runtime.lsof(info.pid, commandLimitMs()));
     } catch {
+      if (budgetExpired()) return aborted;
       continue;
     }
     if (ports.length > 0) {
       sawPort = true;
     }
     for (const port of ports) {
-      if (signal?.aborted) return aborted;
-      const rawResponse = await tryRequest(runtime, port, info.csrfToken, signal);
-      if (signal?.aborted) return aborted;
+      if (budgetExpired(50)) return aborted;
+      const rawResponse = await tryRequest(runtime, port, info.csrfToken, signal, requestLimitMs());
+      if (budgetExpired()) return aborted;
       if (rawResponse === probeAuthRejected) {
         sawAuthRejection = true;
         continue;
@@ -489,8 +507,11 @@ async function refreshQuota(cachePath, runtime = defaultRuntime(), signal) {
       const built = buildQuotaCache(rawResponse, runtime.now());
       if (built) {
         const result = saveQuotaCache(cachePath, built, runtime);
-        if (identity) {
-          saveServerHint(cachePath, { pid: info.pid, port, identity, discoveredAt: runtime.now().toISOString() }, runtime);
+        if (info.kind === "agy" && !budgetExpired(50)) {
+          const identity = processIdentity(runtime, info.pid, commandLimitMs());
+          if (identity) {
+            saveServerHint(cachePath, { pid: info.pid, port, identity, discoveredAt: runtime.now().toISOString() }, runtime);
+          }
         }
         return result;
       }
@@ -522,7 +543,7 @@ function saveQuotaCache(cachePath, built, runtime) {
     summary: built.summary
   };
 }
-function loadServerHint(cachePath, runtime) {
+function loadServerHint(cachePath, runtime, timeoutMs) {
   try {
     const raw = runtime.readFile?.(`${cachePath}.server.json`);
     if (!raw || raw.length > 4096) return null;
@@ -530,16 +551,16 @@ function loadServerHint(cachePath, runtime) {
     if (!hint || typeof hint.pid !== "string" || !/^[1-9]\d{0,9}$/.test(hint.pid) || Number(hint.pid) > 2147483647 || !Number.isInteger(hint.port) || hint.port < 1 || hint.port > 65535 || typeof hint.identity !== "string" || hint.identity === "" || typeof hint.discoveredAt !== "string") return null;
     const age = runtime.now().getTime() - Date.parse(hint.discoveredAt);
     if (!Number.isFinite(age) || age < 0 || age >= 5 * 60 * 1e3) return null;
-    if (processIdentity(runtime, hint.pid) !== hint.identity) return null;
-    const command = runtime.processCommand?.(hint.pid).trim().match(agyCommand);
+    if (processIdentity(runtime, hint.pid, timeoutMs) !== hint.identity) return null;
+    const command = runtime.processCommand?.(hint.pid, timeoutMs).trim().match(agyCommand);
     return command?.index === 0 && command[1] !== "acp" ? hint : null;
   } catch {
     return null;
   }
 }
-function processIdentity(runtime, pid) {
+function processIdentity(runtime, pid, timeoutMs) {
   try {
-    return runtime.processIdentity?.(pid) || null;
+    return runtime.processIdentity?.(pid, timeoutMs) || null;
   } catch {
     return null;
   }
@@ -551,32 +572,42 @@ function saveServerHint(cachePath, hint, runtime) {
   } catch {
   }
 }
-async function tryRequest(runtime, port, csrfToken, signal) {
+async function tryRequest(runtime, port, csrfToken, signal, timeoutMs) {
   try {
-    return await runtime.request(port, csrfToken, signal);
+    return await runtime.request(port, csrfToken, signal, timeoutMs);
   } catch {
     return null;
   }
 }
+function effectiveTimeoutMs(limitMs, fallbackMs) {
+  if (limitMs === void 0 || !Number.isFinite(limitMs)) return fallbackMs;
+  return Math.max(50, Math.min(fallbackMs, Math.floor(limitMs)));
+}
 function defaultRuntime() {
   return {
-    ps: () => (0, import_node_child_process.execFileSync)("ps", ["auxww"], { encoding: "utf8", timeout: discoveryCommandTimeoutMs }),
-    lsof: (pid) => (0, import_node_child_process.execFileSync)("lsof", ["-nP", "-iTCP", "-a", "-p", pid], { encoding: "utf8", timeout: discoveryCommandTimeoutMs }),
-    request: queryLanguageServer,
+    ps: (timeoutMs) => (0, import_node_child_process.execFileSync)("ps", ["auxww"], {
+      encoding: "utf8",
+      timeout: effectiveTimeoutMs(timeoutMs, discoveryCommandTimeoutMs)
+    }),
+    lsof: (pid, timeoutMs) => (0, import_node_child_process.execFileSync)("lsof", ["-nP", "-iTCP", "-a", "-p", pid], {
+      encoding: "utf8",
+      timeout: effectiveTimeoutMs(timeoutMs, discoveryCommandTimeoutMs)
+    }),
+    request: (port, csrfToken, signal, timeoutMs) => queryLanguageServer(port, csrfToken, signal, effectiveTimeoutMs(timeoutMs, loopbackRequestTimeoutMs)),
     now: () => /* @__PURE__ */ new Date(),
     readFile: (filePath) => import_node_fs3.default.readFileSync(filePath, "utf8"),
-    processIdentity: (pid) => {
+    processIdentity: (pid, timeoutMs) => {
       const identity = (0, import_node_child_process.execFileSync)("ps", ["-p", pid, "-o", "lstart=", "-o", "comm="], {
         encoding: "utf8",
-        timeout: discoveryCommandTimeoutMs,
+        timeout: effectiveTimeoutMs(timeoutMs, discoveryCommandTimeoutMs),
         env: { ...process.env, LC_ALL: "C" }
       }).trim();
       const match = identity.match(/^\w{3}\s+\w{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4}\s+(.+)$/);
       return match && import_node_path.default.basename(match[1]) === "agy" ? identity : null;
     },
-    processCommand: (pid) => (0, import_node_child_process.execFileSync)("ps", ["-ww", "-p", pid, "-o", "args="], {
+    processCommand: (pid, timeoutMs) => (0, import_node_child_process.execFileSync)("ps", ["-ww", "-p", pid, "-o", "args="], {
       encoding: "utf8",
-      timeout: discoveryCommandTimeoutMs
+      timeout: effectiveTimeoutMs(timeoutMs, discoveryCommandTimeoutMs)
     }),
     // The cache carries a masked email, plan name, and per-model quota, so keep it private instead
     // of leaving it world-readable under the default umask.
@@ -3937,14 +3968,15 @@ async function runCli(args, deps = {}) {
     const [cache, ok, primaryUnloadable] = loadQuotaFromCandidates(quotaCacheReadCandidates());
     const cliVersion = safeCliVersion(payload?.version);
     const probeRejected = authRejectedFor(cachePath, cliVersion);
+    const budgetMs = deps.sameFrameRefreshBudgetMs ?? sameFrameRefreshBudgetMs;
     const [displayCache, refreshed] = await refreshQuotaBeforeRenderIfNeeded(
       cachePath,
       ok ? cache : null,
       payload,
-      deps.refreshQuota ?? ((cachePath2, signal) => refreshQuota(cachePath2, void 0, signal)),
+      deps.refreshQuota ?? ((cachePath2, signal) => refreshQuota(cachePath2, void 0, signal, budgetMs)),
       cliVersion,
       probeRejected,
-      deps.sameFrameRefreshBudgetMs ?? sameFrameRefreshBudgetMs
+      budgetMs
     );
     triggerBackgroundRefreshIfNeeded(cachePath, displayCache, payload, primaryUnloadable && !refreshed, cliVersion, probeRejected);
     let tokenMetrics = null;
@@ -4417,6 +4449,35 @@ function safeCliVersion(raw) {
 function authRejectedPath(cachePath) {
   return cachePath === "" ? "" : `${cachePath}.auth-rejected.json`;
 }
+var maxTrackedRejectedVersions = 16;
+function normalizeRejectedVersions(primary, rawList) {
+  const seen = /* @__PURE__ */ new Set();
+  const out = [];
+  if (Array.isArray(rawList)) {
+    for (const item of rawList) {
+      const safe = safeCliVersion(item);
+      if (safe !== "" && !seen.has(safe)) {
+        seen.add(safe);
+        out.push(safe);
+      }
+    }
+  }
+  const safePrimary = safeCliVersion(primary);
+  if (safePrimary !== "" && !seen.has(safePrimary)) {
+    seen.add(safePrimary);
+    out.push(safePrimary);
+  }
+  if (out.length <= 1) {
+    return void 0;
+  }
+  return out.slice(-maxTrackedRejectedVersions);
+}
+function markerHasVersion(marker, cliVersion) {
+  if (!marker || cliVersion === "") {
+    return false;
+  }
+  return marker.cliVersion === cliVersion || (marker.cliVersions?.includes(cliVersion) ?? false);
+}
 function readRejectionMarker(cachePath) {
   const markerPath = authRejectedPath(cachePath);
   if (markerPath === "") {
@@ -4427,8 +4488,10 @@ function readRejectionMarker(cachePath) {
     if (typeof marker.cliVersion !== "string") {
       return null;
     }
+    const cliVersions = normalizeRejectedVersions(marker.cliVersion, marker.cliVersions);
     return {
       cliVersion: marker.cliVersion,
+      ...cliVersions ? { cliVersions } : {},
       rejectedAt: typeof marker.rejectedAt === "string" ? marker.rejectedAt : "",
       usageFailures: Number.isInteger(marker.usageFailures) && (marker.usageFailures ?? 0) > 0 ? marker.usageFailures : void 0,
       usageRetryAt: typeof marker.usageRetryAt === "string" ? marker.usageRetryAt : void 0
@@ -4444,7 +4507,7 @@ function writeRejectionMarker(cachePath, marker) {
 `, { encoding: "utf8", mode: 384 });
 }
 function authRejectedFor(cachePath, cliVersion) {
-  return cliVersion !== "" && readRejectionMarker(cachePath)?.cliVersion === cliVersion;
+  return markerHasVersion(readRejectionMarker(cachePath), cliVersion);
 }
 function recordAuthRejection(cachePath, result, cliVersion) {
   if (authRejectedPath(cachePath) === "") {
@@ -4453,20 +4516,34 @@ function recordAuthRejection(cachePath, result, cliVersion) {
   try {
     if (result.ok) {
       import_node_fs10.default.rmSync(authRejectedPath(cachePath), { force: true });
-    } else if (result.authRejected && cliVersion !== "" && !authRejectedFor(cachePath, cliVersion)) {
-      writeRejectionMarker(cachePath, { cliVersion, rejectedAt: (/* @__PURE__ */ new Date()).toISOString() });
+    } else if (result.authRejected && cliVersion !== "") {
+      const prev = readRejectionMarker(cachePath);
+      if (markerHasVersion(prev, cliVersion)) {
+        return;
+      }
+      const existing = prev ? prev.cliVersions ?? [prev.cliVersion] : [];
+      const cliVersions = normalizeRejectedVersions(cliVersion, [...existing, cliVersion]);
+      writeRejectionMarker(cachePath, {
+        cliVersion,
+        ...cliVersions ? { cliVersions } : {},
+        rejectedAt: (/* @__PURE__ */ new Date()).toISOString()
+      });
     }
   } catch {
   }
 }
 function recordUsageOutcome(cachePath, cliVersion, ok) {
   const marker = readRejectionMarker(cachePath);
-  if (!marker || cliVersion === "" || marker.cliVersion !== cliVersion) {
+  if (!marker || cliVersion === "" || !markerHasVersion(marker, cliVersion)) {
     return;
   }
   try {
     if (ok) {
-      writeRejectionMarker(cachePath, { cliVersion: marker.cliVersion, rejectedAt: marker.rejectedAt });
+      writeRejectionMarker(cachePath, {
+        cliVersion: marker.cliVersion,
+        ...marker.cliVersions ? { cliVersions: marker.cliVersions } : {},
+        rejectedAt: marker.rejectedAt
+      });
       return;
     }
     const failures = (marker.usageFailures ?? 0) + 1;

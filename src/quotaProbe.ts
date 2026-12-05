@@ -17,15 +17,15 @@ export interface LanguageServerInfo {
 }
 
 export interface ProbeRuntime {
-  ps(): string;
-  lsof(pid: string): string;
-  request(port: number, csrfToken: string, signal?: AbortSignal): Promise<unknown | null>;
+  ps(timeoutMs?: number): string;
+  lsof(pid: string, timeoutMs?: number): string;
+  request(port: number, csrfToken: string, signal?: AbortSignal, timeoutMs?: number): Promise<unknown | null>;
   now(): Date;
   writeFile(filePath: string, data: string): void;
   mkdir(dirPath: string): void;
   readFile?(filePath: string): string;
-  processIdentity?(pid: string): string | null;
-  processCommand?(pid: string): string;
+  processIdentity?(pid: string, timeoutMs?: number): string | null;
+  processCommand?(pid: string, timeoutMs?: number): string;
   platform?: string;
 }
 
@@ -140,9 +140,33 @@ export function buildQuotaCache(rawResponse: unknown, now: Date): { cache: unkno
   return { cache, summary: lines.join("\n") };
 }
 
-export async function refreshQuota(cachePath: string, runtime: ProbeRuntime = defaultRuntime(), signal?: AbortSignal): Promise<RefreshResult> {
+export async function refreshQuota(
+  cachePath: string,
+  runtime: ProbeRuntime = defaultRuntime(),
+  signal?: AbortSignal,
+  budgetMs?: number
+): Promise<RefreshResult> {
   const aborted: RefreshResult = { ok: false, message: "Quota refresh aborted." };
-  if (signal?.aborted) return aborted;
+  const deadlineMs = budgetMs !== undefined && Number.isFinite(budgetMs) && budgetMs > 0
+    ? performance.now() + budgetMs
+    : undefined;
+  const remainingMs = (): number | undefined =>
+    deadlineMs === undefined ? undefined : Math.max(0, Math.floor(deadlineMs - performance.now()));
+  const budgetExpired = (minWorkMs = 0): boolean => {
+    if (signal?.aborted) return true;
+    const rem = remainingMs();
+    return rem !== undefined && rem <= minWorkMs;
+  };
+  const commandLimitMs = (): number | undefined => {
+    const rem = remainingMs();
+    return rem === undefined ? undefined : Math.min(discoveryCommandTimeoutMs, rem);
+  };
+  const requestLimitMs = (): number | undefined => {
+    const rem = remainingMs();
+    return rem === undefined ? undefined : Math.min(loopbackRequestTimeoutMs, rem);
+  };
+
+  if (budgetExpired()) return aborted;
   // Discovery reads the process list with ps and the listening ports with lsof, neither of which
   // Windows has. From CLI 1.2.2 on the loopback refuses the status line on every platform anyway, so
   // this is reported as that refusal, which routes the refresh to /usage with its pacing and backoff.
@@ -153,23 +177,26 @@ export async function refreshQuota(cachePath: string, runtime: ProbeRuntime = de
       message: "Loopback quota discovery needs ps and lsof, which Windows does not have, so quota comes from agy /usage."
     };
   }
-  const hint = loadServerHint(cachePath, runtime);
-  if (signal?.aborted) return aborted;
+  const hint = loadServerHint(cachePath, runtime, commandLimitMs());
+  if (budgetExpired()) return aborted;
   if (hint) {
-    const raw = await tryRequest(runtime, hint.port, "", signal);
-    if (signal?.aborted) return aborted;
+    const raw = await tryRequest(runtime, hint.port, "", signal, requestLimitMs());
+    if (budgetExpired()) return aborted;
     const built = buildQuotaCache(raw, runtime.now());
     if (built) return saveQuotaCache(cachePath, built, runtime);
     // This is a disposable discovery hint, never quota or credentials. A concurrent replacement
     // lost here only costs another discovery; it cannot suppress or corrupt the quota refresh.
     saveServerHint(cachePath, null, runtime);
   }
+  if (budgetExpired(50)) return aborted;
   let psOutput: string;
   try {
-    psOutput = runtime.ps();
+    psOutput = runtime.ps(commandLimitMs());
   } catch (error) {
+    if (budgetExpired()) return aborted;
     return { ok: false, message: `Could not list running processes: ${error instanceof Error ? error.message : String(error)}` };
   }
+  if (budgetExpired()) return aborted;
   const languageServer = parseLanguageServerInfo(psOutput);
   const candidates = [...parseAgyServerInfos(psOutput), ...(languageServer ? [languageServer] : [])];
   if (candidates.length === 0) {
@@ -180,23 +207,21 @@ export async function refreshQuota(cachePath: string, runtime: ProbeRuntime = de
   let sawResponse = false;
   let sawAuthRejection = false;
   for (const info of candidates) {
-    if (signal?.aborted) return aborted;
-    // Identity is required only for hint reuse. If targeted inspection fails, full discovery
-    // must remain available; the optional optimization must never disable quota refreshes.
-    const identity = info.kind === "agy" ? processIdentity(runtime, info.pid) : null;
+    if (budgetExpired(50)) return aborted;
     let ports: number[];
     try {
-      ports = parseListeningPorts(runtime.lsof(info.pid));
+      ports = parseListeningPorts(runtime.lsof(info.pid, commandLimitMs()));
     } catch {
+      if (budgetExpired()) return aborted;
       continue;
     }
     if (ports.length > 0) {
       sawPort = true;
     }
     for (const port of ports) {
-      if (signal?.aborted) return aborted;
-      const rawResponse = await tryRequest(runtime, port, info.csrfToken, signal);
-      if (signal?.aborted) return aborted;
+      if (budgetExpired(50)) return aborted;
+      const rawResponse = await tryRequest(runtime, port, info.csrfToken, signal, requestLimitMs());
+      if (budgetExpired()) return aborted;
       if (rawResponse === probeAuthRejected) {
         sawAuthRejection = true;
         continue;
@@ -205,8 +230,13 @@ export async function refreshQuota(cachePath: string, runtime: ProbeRuntime = de
       const built = buildQuotaCache(rawResponse, runtime.now());
       if (built) {
         const result = saveQuotaCache(cachePath, built, runtime);
-        if (identity) {
-          saveServerHint(cachePath, { pid: info.pid, port, identity, discoveredAt: runtime.now().toISOString() }, runtime);
+        // Inspect process identity only after a port actually answered with valid quota so auth-refused
+        // or unresponsive processes do not pay for an extra synchronous `ps` subprocess each.
+        if (info.kind === "agy" && !budgetExpired(50)) {
+          const identity = processIdentity(runtime, info.pid, commandLimitMs());
+          if (identity) {
+            saveServerHint(cachePath, { pid: info.pid, port, identity, discoveredAt: runtime.now().toISOString() }, runtime);
+          }
         }
         return result;
       }
@@ -241,7 +271,7 @@ function saveQuotaCache(cachePath: string, built: NonNullable<ReturnType<typeof 
   };
 }
 
-function loadServerHint(cachePath: string, runtime: ProbeRuntime): ServerHint | null {
+function loadServerHint(cachePath: string, runtime: ProbeRuntime, timeoutMs?: number): ServerHint | null {
   try {
     const raw = runtime.readFile?.(`${cachePath}.server.json`);
     if (!raw || raw.length > 4096) return null;
@@ -251,17 +281,17 @@ function loadServerHint(cachePath: string, runtime: ProbeRuntime): ServerHint | 
       typeof hint.identity !== "string" || hint.identity === "" || typeof hint.discoveredAt !== "string") return null;
     const age = runtime.now().getTime() - Date.parse(hint.discoveredAt);
     if (!Number.isFinite(age) || age < 0 || age >= 5 * 60 * 1000) return null;
-    if (processIdentity(runtime, hint.pid) !== hint.identity) return null;
-    const command = runtime.processCommand?.(hint.pid).trim().match(agyCommand);
+    if (processIdentity(runtime, hint.pid, timeoutMs) !== hint.identity) return null;
+    const command = runtime.processCommand?.(hint.pid, timeoutMs).trim().match(agyCommand);
     return command?.index === 0 && command[1] !== "acp" ? hint : null;
   } catch {
     return null;
   }
 }
 
-function processIdentity(runtime: ProbeRuntime, pid: string): string | null {
+function processIdentity(runtime: ProbeRuntime, pid: string, timeoutMs?: number): string | null {
   try {
-    return runtime.processIdentity?.(pid) || null;
+    return runtime.processIdentity?.(pid, timeoutMs) || null;
   } catch {
     return null;
   }
@@ -275,31 +305,49 @@ function saveServerHint(cachePath: string, hint: ServerHint | null, runtime: Pro
   }
 }
 
-async function tryRequest(runtime: ProbeRuntime, port: number, csrfToken: string, signal?: AbortSignal): Promise<unknown | null> {
+async function tryRequest(
+  runtime: ProbeRuntime,
+  port: number,
+  csrfToken: string,
+  signal?: AbortSignal,
+  timeoutMs?: number
+): Promise<unknown | null> {
   try {
-    return await runtime.request(port, csrfToken, signal);
+    return await runtime.request(port, csrfToken, signal, timeoutMs);
   } catch {
     return null;
   }
 }
 
+function effectiveTimeoutMs(limitMs: number | undefined, fallbackMs: number): number {
+  if (limitMs === undefined || !Number.isFinite(limitMs)) return fallbackMs;
+  return Math.max(50, Math.min(fallbackMs, Math.floor(limitMs)));
+}
+
 function defaultRuntime(): ProbeRuntime {
   return {
-    ps: () => execFileSync("ps", ["auxww"], { encoding: "utf8", timeout: discoveryCommandTimeoutMs }),
-    lsof: (pid: string) =>
-      execFileSync("lsof", ["-nP", "-iTCP", "-a", "-p", pid], { encoding: "utf8", timeout: discoveryCommandTimeoutMs }),
-    request: queryLanguageServer,
+    ps: timeoutMs => execFileSync("ps", ["auxww"], {
+      encoding: "utf8", timeout: effectiveTimeoutMs(timeoutMs, discoveryCommandTimeoutMs)
+    }),
+    lsof: (pid: string, timeoutMs?: number) =>
+      execFileSync("lsof", ["-nP", "-iTCP", "-a", "-p", pid], {
+        encoding: "utf8", timeout: effectiveTimeoutMs(timeoutMs, discoveryCommandTimeoutMs)
+      }),
+    request: (port, csrfToken, signal, timeoutMs) =>
+      queryLanguageServer(port, csrfToken, signal, effectiveTimeoutMs(timeoutMs, loopbackRequestTimeoutMs)),
     now: () => new Date(),
     readFile: filePath => fs.readFileSync(filePath, "utf8"),
-    processIdentity: pid => {
+    processIdentity: (pid, timeoutMs) => {
       const identity = execFileSync("ps", ["-p", pid, "-o", "lstart=", "-o", "comm="], {
-        encoding: "utf8", timeout: discoveryCommandTimeoutMs, env: { ...process.env, LC_ALL: "C" }
+        encoding: "utf8",
+        timeout: effectiveTimeoutMs(timeoutMs, discoveryCommandTimeoutMs),
+        env: { ...process.env, LC_ALL: "C" }
       }).trim();
       const match = identity.match(/^\w{3}\s+\w{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4}\s+(.+)$/);
       return match && path.basename(match[1]) === "agy" ? identity : null;
     },
-    processCommand: pid => execFileSync("ps", ["-ww", "-p", pid, "-o", "args="], {
-      encoding: "utf8", timeout: discoveryCommandTimeoutMs
+    processCommand: (pid, timeoutMs) => execFileSync("ps", ["-ww", "-p", pid, "-o", "args="], {
+      encoding: "utf8", timeout: effectiveTimeoutMs(timeoutMs, discoveryCommandTimeoutMs)
     }),
     // The cache carries a masked email, plan name, and per-model quota, so keep it private instead
     // of leaving it world-readable under the default umask.
