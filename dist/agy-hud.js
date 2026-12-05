@@ -2495,20 +2495,34 @@ function shortenPathsInText(text) {
     return base || match;
   });
 }
+var genericSubagentRoles = /* @__PURE__ */ new Set([
+  "research",
+  "self",
+  "worker",
+  "agent",
+  "subagent",
+  "swarm",
+  "default",
+  "helper"
+]);
+function extractConcisePromptTitle(prompt) {
+  const lines = prompt.split(/\r?\n/).map((l) => l.trim()).filter((l) => l !== "" && !l.startsWith("```"));
+  if (lines.length === 0) return "";
+  const heading = lines.find((l) => /^#{1,4}\s+\S/.test(l));
+  const raw = heading ? heading.replace(/^#{1,4}\s+/, "") : lines[0];
+  let cleaned = shortenPathsInText(raw.replace(/https?:\/\/(?:www\.)?/gi, ""));
+  cleaned = cleaned.split(/(?:[。；]|(?:\.\s+|;\s+))/)[0] ?? cleaned;
+  cleaned = cleaned.replace(/^(?:please\s+|帮我|请你?|麻烦)/i, "").replace(/^[-*•]\s+/, "");
+  return sanitizeTitleText(cleaned);
+}
 function buildSubagentTitle(role, typeName, prompt) {
   const cleanRole = sanitizeTitleText(role);
   const cleanType = sanitizeTitleText(typeName);
-  const firstLine = prompt.split(/\r?\n/).map((l) => l.trim().replace(/^#+\s*/, "")).find(Boolean) ?? "";
-  const cleanPrompt = sanitizeTitleText(
-    shortenPathsInText(firstLine.replace(/https?:\/\/(?:www\.)?/gi, ""))
-  );
-  if (cleanRole && cleanPrompt) {
-    if (cleanPrompt.toLowerCase().startsWith(cleanRole.toLowerCase())) {
-      return cleanPrompt;
-    }
-    return `${cleanRole}: ${cleanPrompt}`;
+  if (cleanRole && !genericSubagentRoles.has(cleanRole.toLowerCase())) {
+    return cleanRole;
   }
-  return cleanPrompt || cleanRole || cleanType || "subagent";
+  const promptTitle = extractConcisePromptTitle(prompt);
+  return promptTitle || cleanRole || cleanType || "subagent";
 }
 function extractSubagentMetrics(transcriptText) {
   let model;

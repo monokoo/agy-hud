@@ -223,7 +223,7 @@ test("collectActivity enriches subagent title, model, duration, and token usage 
     assert.equal(sub.id, subId);
     assert.equal(sub.status, "completed");
     assert.equal(sub.model, "gemini-3.5-flash-lite");
-    assert.equal(sub.title, "Package Version Reader: Read package.json and return version");
+    assert.equal(sub.title, "Package Version Reader");
     assert.equal(sub.totalTokens, 5060 + 42 + 3452 + 2022 + 63);
     assert.equal(sub.startedAtMs, Date.parse("2026-12-04T18:11:12Z"));
     assert.equal(sub.endedAtMs, Date.parse("2026-12-04T18:11:15Z"));
@@ -272,4 +272,24 @@ test("parseTranscriptActivity handles out-of-order GENERIC results and manage_su
   assert.equal(snap.subagents[0].status, "completed");
   assert.equal(snap.subagents[0].startedAtMs, Date.parse("2026-12-04T18:10:02Z"));
   assert.equal(snap.subagents[0].endedAtMs, Date.parse("2026-12-04T18:10:10Z"));
+});
+
+test("buildSubagentTitle uses concise Role as title and falls back to cleaned Prompt heading when Role is generic", () => {
+  const transcript = [
+    line({ step_index: 0, type: "USER_INPUT", content: "<USER_REQUEST>go</USER_REQUEST>" }),
+    line({
+      step_index: 1,
+      type: "PLANNER_RESPONSE",
+      created_at: "2026-12-04T18:10:00Z",
+      tool_calls: [
+        { name: "invoke_subagent", args: { Role: '"Auth Flow Auditor"', TypeName: '"research"', Prompt: '"Read /a/b/auth.ts and check every route."' } },
+        { name: "invoke_subagent", args: { Role: '"research"', TypeName: '"research"', Prompt: '"# Investigate Cache Eviction\nCheck /a/b/cache.ts in detail."' } }
+      ]
+    })
+  ].join("\n");
+
+  const snap = parseTranscriptActivity(transcript, { agentState: "tool_use" });
+  assert.equal(snap.subagents.length, 2);
+  assert.equal(snap.subagents[0].title, "Auth Flow Auditor");
+  assert.equal(snap.subagents[1].title, "Investigate Cache Eviction");
 });
