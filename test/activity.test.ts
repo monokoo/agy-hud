@@ -283,7 +283,7 @@ test("buildSubagentTitle uses concise Role as title and falls back to cleaned Pr
       created_at: "2026-12-04T18:10:00Z",
       tool_calls: [
         { name: "invoke_subagent", args: { Role: '"Auth Flow Auditor"', TypeName: '"research"', Prompt: '"Read /a/b/auth.ts and check every route."' } },
-        { name: "invoke_subagent", args: { Role: '"research"', TypeName: '"research"', Prompt: '"# Investigate Cache Eviction\nCheck /a/b/cache.ts in detail."' } }
+        { name: "invoke_subagent", args: { Role: '"research"', TypeName: '"research"', Prompt: JSON.stringify("# Investigate Cache Eviction\nCheck /a/b/cache.ts in detail.") } }
       ]
     })
   ].join("\n");
