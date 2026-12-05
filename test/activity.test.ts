@@ -236,3 +236,40 @@ test("collectActivity enriches subagent title, model, duration, and token usage 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("parseTranscriptActivity handles out-of-order GENERIC results and manage_subagents kill", () => {
+  const transcript = [
+    line({ step_index: 0, type: "USER_INPUT", content: "<USER_REQUEST>parallel</USER_REQUEST>" }),
+    line({
+      step_index: 1,
+      type: "PLANNER_RESPONSE",
+      created_at: "2026-12-04T18:10:00Z",
+      tool_calls: [
+        { name: "invoke_subagent", args: { Role: '"Worker A"', TypeName: '"research"', Prompt: '"Task A"' } },
+        { name: "read_file", args: { Path: '"/tmp/foo.txt"' } }
+      ]
+    }),
+    // read_file completes BEFORE invoke_subagent
+    line({ step_index: 2, type: "GENERIC", created_at: "2026-12-04T18:10:01Z", content: "Showing lines 1-5" }),
+    line({
+      step_index: 3,
+      type: "GENERIC",
+      created_at: "2026-12-04T18:10:02Z",
+      content: 'Created the following subagent:\n{\n  "conversationId": "sub-aaa"\n}'
+    }),
+    line({
+      step_index: 4,
+      type: "PLANNER_RESPONSE",
+      created_at: "2026-12-04T18:10:10Z",
+      tool_calls: [{ name: "manage_subagents", args: { Action: '"kill"', ConversationIds: '["sub-aaa"]' } }]
+    }),
+    line({ step_index: 5, type: "GENERIC", created_at: "2026-12-04T18:10:10Z", content: "killed" })
+  ].join("\n");
+
+  const snap = parseTranscriptActivity(transcript, { agentState: "tool_use" });
+  assert.equal(snap.subagents.length, 1);
+  assert.equal(snap.subagents[0].id, "sub-aaa");
+  assert.equal(snap.subagents[0].status, "completed");
+  assert.equal(snap.subagents[0].startedAtMs, Date.parse("2026-12-04T18:10:02Z"));
+  assert.equal(snap.subagents[0].endedAtMs, Date.parse("2026-12-04T18:10:10Z"));
+});

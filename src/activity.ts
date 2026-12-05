@@ -468,6 +468,44 @@ export function parseTranscriptActivity(
       trackedSubagents.push(sub);
       return sub;
     }
+    if (rawName === "manage_subagents") {
+      const action = stringArg(tc.args, ["Action", "action"]);
+      if (action === "kill_all") {
+        for (const sub of trackedSubagents) {
+          if (sub.status === "running") {
+            sub.status = "completed";
+            if (createdAtMs !== undefined) sub.endedAtMs = createdAtMs;
+          }
+        }
+      } else if (action === "kill") {
+        const ids = decodeArg(tc.args?.ConversationIds ?? tc.args?.conversation_ids);
+        if (Array.isArray(ids)) {
+          for (const rawId of ids) {
+            if (typeof rawId !== "string") continue;
+            const sub = subagentById.get(rawId.trim());
+            if (sub && sub.status === "running") {
+              sub.status = "completed";
+              if (createdAtMs !== undefined) sub.endedAtMs = createdAtMs;
+            }
+          }
+        }
+      }
+      return undefined;
+    }
+    if (rawName === "swarm" && stringArg(tc.args, ["action"]) === "kill") {
+      const name = sanitizeTitleText(stringArg(tc.args, ["name"])).toLowerCase();
+      if (name) {
+        for (let i = trackedSubagents.length - 1; i >= 0; i -= 1) {
+          const sub = trackedSubagents[i];
+          if (sub.typeName === "swarm" && sub.role.toLowerCase() === name && sub.status === "running") {
+            sub.status = "completed";
+            if (createdAtMs !== undefined) sub.endedAtMs = createdAtMs;
+            break;
+          }
+        }
+      }
+      return undefined;
+    }
     if (rawName === "swarm" && stringArg(tc.args, ["action"]) === "add") {
       const name = stringArg(tc.args, ["name"]);
       const brief = stringArg(tc.args, ["brief"]);
@@ -499,21 +537,26 @@ export function parseTranscriptActivity(
     if (line.length < 10) continue;
     const head = line.slice(0, 260);
     if (/"type"\s*:\s*"GENERIC"/.test(head)) {
+      if (line.includes("conversationId") && line.includes("Created the following subagent")) {
+        const idMatch = line.match(/conversationId\\*"\s*:\s*\\*"([0-9A-Za-z_-]{1,128})/);
+        if (idMatch && idMatch[1]) {
+          const targetSub =
+            pendingBatch.find(slot => slot.subagent && !slot.subagent.id)?.subagent ??
+            [...trackedSubagents].reverse().find(s => !s.id && s.typeName !== "swarm");
+          if (targetSub) {
+            targetSub.id = idMatch[1];
+            subagentById.set(idMatch[1], targetSub);
+            const tsMatch = head.match(/"created_at"\s*:\s*"([^"]+)"/);
+            const ts = tsMatch ? parseIsoMs(tsMatch[1]) : undefined;
+            if (ts !== undefined) {
+              targetSub.startedAtMs = ts;
+            }
+          }
+        }
+      }
       if (completedInBatch < pendingBatch.length) {
         const slot = pendingBatch[completedInBatch];
         recordCompleted(slot.tc);
-        if (slot.subagent) {
-          const idMatch = line.match(/conversationId\\*"\s*:\s*\\*"([0-9A-Za-z_-]{1,128})/);
-          if (idMatch && idMatch[1]) {
-            slot.subagent.id = idMatch[1];
-            subagentById.set(idMatch[1], slot.subagent);
-          }
-          const tsMatch = head.match(/"created_at"\s*:\s*"([^"]+)"/);
-          const ts = tsMatch ? parseIsoMs(tsMatch[1]) : undefined;
-          if (ts !== undefined) {
-            slot.subagent.startedAtMs = ts;
-          }
-        }
         completedInBatch += 1;
       }
       continue;
@@ -632,8 +675,7 @@ export function collectActivity(conversationId: unknown, opts: CollectActivityOp
     if (!sub.id) continue;
     const isRunning =
       sub.status === "running" ||
-      runningNames.has(sub.role.toLowerCase()) ||
-      (sub.typeName !== undefined && runningNames.has(sub.typeName.toLowerCase()));
+      runningNames.has(sub.role.toLowerCase());
     if (!isRunning && (isIdle || (toolsScope === "turn" && sub.inCurrentTurn === false))) {
       continue;
     }

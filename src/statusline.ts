@@ -638,8 +638,13 @@ function filterVisibleSubagents(subagents: SubagentActivity[], payload: Payload,
 
 function mergeSubagents(payload: Payload, activity: ActivitySnapshot | null, config: Config): SubagentActivity[] {
   const fromTranscript = (activity?.subagents ?? []).map(s => ({ ...s }));
-  if (!Array.isArray(payload.subagents) || payload.subagents.length === 0) {
+  // When CLI explicitly provides payload.subagents (even empty []), treat it as the authoritative
+  // live list so stale/killed transcript subagents cannot appear as phantom running agents.
+  if (!Array.isArray(payload.subagents)) {
     return filterVisibleSubagents(fromTranscript, payload, config);
+  }
+  if (payload.subagents.length === 0) {
+    return [];
   }
   const used = new Set<number>();
   const merged: SubagentActivity[] = [];
@@ -652,20 +657,37 @@ function mergeSubagents(payload: Payload, activity: ActivitySnapshot | null, con
     if (!fallbackLabel && !pId) continue;
     const status = normalizeSubagentStatus(p.status);
     let matchIdx = -1;
-    for (let i = 0; i < fromTranscript.length; i += 1) {
-      if (used.has(i)) continue;
-      const cand = fromTranscript[i];
-      if (pId && cand.id && cand.id === pId) {
-        matchIdx = i;
-        break;
+    // Pass 1: exact conversation ID match.
+    if (pId) {
+      for (let i = fromTranscript.length - 1; i >= 0; i -= 1) {
+        if (used.has(i)) continue;
+        if (fromTranscript[i].id === pId) {
+          matchIdx = i;
+          break;
+        }
       }
-      if (pRole && cand.role.toLowerCase() === pRole.toLowerCase()) {
-        matchIdx = i;
-        break;
+    }
+    // Pass 2: exact role match, preferring the most recent matching subagent (and current turn first).
+    if (matchIdx < 0 && pRole) {
+      const targetRole = pRole.toLowerCase();
+      for (let i = fromTranscript.length - 1; i >= 0; i -= 1) {
+        if (used.has(i)) continue;
+        if (fromTranscript[i].role.toLowerCase() === targetRole) {
+          matchIdx = i;
+          break;
+        }
       }
-      if (pName && (cand.role.toLowerCase() === pName.toLowerCase() || (cand.typeName && cand.typeName.toLowerCase() === pName.toLowerCase()))) {
-        matchIdx = i;
-        break;
+    }
+    // Pass 3: exact name match against role only (never match loosely by generic typeName like "research"
+    // when a distinct role is present, which would misattribute an earlier subagent's title/tokens).
+    if (matchIdx < 0 && !pRole && pName) {
+      const targetName = pName.toLowerCase();
+      for (let i = fromTranscript.length - 1; i >= 0; i -= 1) {
+        if (used.has(i)) continue;
+        if (fromTranscript[i].role.toLowerCase() === targetName) {
+          matchIdx = i;
+          break;
+        }
       }
     }
     if (matchIdx >= 0) {
@@ -691,10 +713,6 @@ function mergeSubagents(payload: Payload, activity: ActivitySnapshot | null, con
         status
       });
     }
-  }
-  for (let i = 0; i < fromTranscript.length; i += 1) {
-    if (used.has(i)) continue;
-    merged.push(fromTranscript[i]);
   }
   return filterVisibleSubagents(merged, payload, config);
 }

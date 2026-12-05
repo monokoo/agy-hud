@@ -408,3 +408,83 @@ test("hides completed subagents when idle or from earlier turns, while keeping r
   ));
   assert.ok(!idleAllDone.includes("Agent:"), idleAllDone);
 });
+
+test("mergeSubagents matches most recent same-role subagent, never crosses distinct roles by typeName, and trusts empty payload.subagents", () => {
+  const config = {
+    ...defaultConfig(),
+    color: false,
+    showAgents: true,
+    toolsScope: "turn" as const
+  };
+  const older = {
+    id: "sub-1",
+    role: "Researcher",
+    typeName: "research",
+    title: "Researcher: Old task from 2 hours ago",
+    status: "completed" as const,
+    model: "gemini-3.5-flash-lite",
+    startedAtMs: Date.parse("2026-12-04T16:00:00Z"),
+    endedAtMs: Date.parse("2026-12-04T16:00:05Z"),
+    totalTokens: 5000,
+    inCurrentTurn: false
+  };
+  const newer = {
+    id: "sub-2",
+    role: "Researcher",
+    typeName: "research",
+    title: "Researcher: Current task",
+    status: "running" as const,
+    model: "gemini-4-neon-high",
+    startedAtMs: Date.parse("2026-12-04T18:12:00Z"),
+    totalTokens: 12000,
+    inCurrentTurn: true
+  };
+
+  // Must match the most recent Researcher (sub-2), NOT the older one (sub-1), and never match a distinct role by typeName.
+  const out = strip(render(
+    basePayload({
+      agent_state: "tool_use",
+      terminal_width: 120,
+      subagents: [
+        { name: "research", role: "Researcher", status: "running" },
+        { name: "research", role: "Brand New Role", status: "running" }
+      ]
+    }),
+    {
+      config,
+      activity: {
+        runningTools: [],
+        completedTools: [],
+        skills: [],
+        mcps: [],
+        steps: null,
+        subagents: [older, newer]
+      },
+      now: new Date("2026-12-04T18:12:08Z")
+    }
+  ));
+  assert.ok(out.includes("◐Agent:Researcher: Current task|4 Neon High|8s|12k"), out);
+  assert.ok(!out.includes("Old task from 2 hours ago"), out);
+  assert.ok(out.includes("◐Agent:Brand New Role|4 Neon High"), out);
+
+  // Explicit empty payload.subagents suppresses stale transcript-only running entries.
+  const emptyLive = strip(render(
+    basePayload({
+      agent_state: "tool_use",
+      terminal_width: 120,
+      subagents: []
+    }),
+    {
+      config,
+      activity: {
+        runningTools: [],
+        completedTools: [],
+        skills: [],
+        mcps: [],
+        steps: null,
+        subagents: [newer]
+      }
+    }
+  ));
+  assert.ok(!emptyLive.includes("Agent:"), emptyLive);
+});

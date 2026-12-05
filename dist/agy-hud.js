@@ -1624,8 +1624,11 @@ function filterVisibleSubagents(subagents, payload, config) {
 }
 function mergeSubagents(payload, activity, config) {
   const fromTranscript = (activity?.subagents ?? []).map((s) => ({ ...s }));
-  if (!Array.isArray(payload.subagents) || payload.subagents.length === 0) {
+  if (!Array.isArray(payload.subagents)) {
     return filterVisibleSubagents(fromTranscript, payload, config);
+  }
+  if (payload.subagents.length === 0) {
+    return [];
   }
   const used = /* @__PURE__ */ new Set();
   const merged = [];
@@ -1638,20 +1641,33 @@ function mergeSubagents(payload, activity, config) {
     if (!fallbackLabel && !pId) continue;
     const status = normalizeSubagentStatus(p.status);
     let matchIdx = -1;
-    for (let i = 0; i < fromTranscript.length; i += 1) {
-      if (used.has(i)) continue;
-      const cand = fromTranscript[i];
-      if (pId && cand.id && cand.id === pId) {
-        matchIdx = i;
-        break;
+    if (pId) {
+      for (let i = fromTranscript.length - 1; i >= 0; i -= 1) {
+        if (used.has(i)) continue;
+        if (fromTranscript[i].id === pId) {
+          matchIdx = i;
+          break;
+        }
       }
-      if (pRole && cand.role.toLowerCase() === pRole.toLowerCase()) {
-        matchIdx = i;
-        break;
+    }
+    if (matchIdx < 0 && pRole) {
+      const targetRole = pRole.toLowerCase();
+      for (let i = fromTranscript.length - 1; i >= 0; i -= 1) {
+        if (used.has(i)) continue;
+        if (fromTranscript[i].role.toLowerCase() === targetRole) {
+          matchIdx = i;
+          break;
+        }
       }
-      if (pName && (cand.role.toLowerCase() === pName.toLowerCase() || cand.typeName && cand.typeName.toLowerCase() === pName.toLowerCase())) {
-        matchIdx = i;
-        break;
+    }
+    if (matchIdx < 0 && !pRole && pName) {
+      const targetName = pName.toLowerCase();
+      for (let i = fromTranscript.length - 1; i >= 0; i -= 1) {
+        if (used.has(i)) continue;
+        if (fromTranscript[i].role.toLowerCase() === targetName) {
+          matchIdx = i;
+          break;
+        }
       }
     }
     if (matchIdx >= 0) {
@@ -1675,10 +1691,6 @@ function mergeSubagents(payload, activity, config) {
         status
       });
     }
-  }
-  for (let i = 0; i < fromTranscript.length; i += 1) {
-    if (used.has(i)) continue;
-    merged.push(fromTranscript[i]);
   }
   return filterVisibleSubagents(merged, payload, config);
 }
@@ -2810,6 +2822,44 @@ function parseTranscriptActivity(text, opts = {}) {
       trackedSubagents.push(sub);
       return sub;
     }
+    if (rawName === "manage_subagents") {
+      const action = stringArg(tc.args, ["Action", "action"]);
+      if (action === "kill_all") {
+        for (const sub of trackedSubagents) {
+          if (sub.status === "running") {
+            sub.status = "completed";
+            if (createdAtMs !== void 0) sub.endedAtMs = createdAtMs;
+          }
+        }
+      } else if (action === "kill") {
+        const ids = decodeArg(tc.args?.ConversationIds ?? tc.args?.conversation_ids);
+        if (Array.isArray(ids)) {
+          for (const rawId of ids) {
+            if (typeof rawId !== "string") continue;
+            const sub = subagentById.get(rawId.trim());
+            if (sub && sub.status === "running") {
+              sub.status = "completed";
+              if (createdAtMs !== void 0) sub.endedAtMs = createdAtMs;
+            }
+          }
+        }
+      }
+      return void 0;
+    }
+    if (rawName === "swarm" && stringArg(tc.args, ["action"]) === "kill") {
+      const name = sanitizeTitleText(stringArg(tc.args, ["name"])).toLowerCase();
+      if (name) {
+        for (let i = trackedSubagents.length - 1; i >= 0; i -= 1) {
+          const sub = trackedSubagents[i];
+          if (sub.typeName === "swarm" && sub.role.toLowerCase() === name && sub.status === "running") {
+            sub.status = "completed";
+            if (createdAtMs !== void 0) sub.endedAtMs = createdAtMs;
+            break;
+          }
+        }
+      }
+      return void 0;
+    }
     if (rawName === "swarm" && stringArg(tc.args, ["action"]) === "add") {
       const name = stringArg(tc.args, ["name"]);
       const brief = stringArg(tc.args, ["brief"]);
@@ -2839,21 +2889,24 @@ function parseTranscriptActivity(text, opts = {}) {
     if (line.length < 10) continue;
     const head = line.slice(0, 260);
     if (/"type"\s*:\s*"GENERIC"/.test(head)) {
+      if (line.includes("conversationId") && line.includes("Created the following subagent")) {
+        const idMatch = line.match(/conversationId\\*"\s*:\s*\\*"([0-9A-Za-z_-]{1,128})/);
+        if (idMatch && idMatch[1]) {
+          const targetSub = pendingBatch.find((slot) => slot.subagent && !slot.subagent.id)?.subagent ?? [...trackedSubagents].reverse().find((s) => !s.id && s.typeName !== "swarm");
+          if (targetSub) {
+            targetSub.id = idMatch[1];
+            subagentById.set(idMatch[1], targetSub);
+            const tsMatch = head.match(/"created_at"\s*:\s*"([^"]+)"/);
+            const ts = tsMatch ? parseIsoMs(tsMatch[1]) : void 0;
+            if (ts !== void 0) {
+              targetSub.startedAtMs = ts;
+            }
+          }
+        }
+      }
       if (completedInBatch < pendingBatch.length) {
         const slot = pendingBatch[completedInBatch];
         recordCompleted(slot.tc);
-        if (slot.subagent) {
-          const idMatch = line.match(/conversationId\\*"\s*:\s*\\*"([0-9A-Za-z_-]{1,128})/);
-          if (idMatch && idMatch[1]) {
-            slot.subagent.id = idMatch[1];
-            subagentById.set(idMatch[1], slot.subagent);
-          }
-          const tsMatch = head.match(/"created_at"\s*:\s*"([^"]+)"/);
-          const ts = tsMatch ? parseIsoMs(tsMatch[1]) : void 0;
-          if (ts !== void 0) {
-            slot.subagent.startedAtMs = ts;
-          }
-        }
         completedInBatch += 1;
       }
       continue;
@@ -2957,7 +3010,7 @@ function collectActivity(conversationId, opts = {}) {
   const runningNames = new Set((opts.runningSubagentNames ?? []).map((n) => n.toLowerCase()));
   for (const sub of snapshot.subagents) {
     if (!sub.id) continue;
-    const isRunning = sub.status === "running" || runningNames.has(sub.role.toLowerCase()) || sub.typeName !== void 0 && runningNames.has(sub.typeName.toLowerCase());
+    const isRunning = sub.status === "running" || runningNames.has(sub.role.toLowerCase());
     if (!isRunning && (isIdle || toolsScope === "turn" && sub.inCurrentTurn === false)) {
       continue;
     }
@@ -3593,7 +3646,7 @@ function renderStatusline(input, cfg = defaultConfig(), cache = null, tokenMetri
   let activity = null;
   if (cfg.showTools || cfg.showSkills || cfg.showMcps || cfg.showTodos || cfg.showAgents) {
     try {
-      const runningSubagentNames = Array.isArray(payload.subagents) ? payload.subagents.filter((s) => s && s.status === "running").flatMap((s) => [s.role, s.name].filter((v) => typeof v === "string" && v.trim() !== "")) : [];
+      const runningSubagentNames = Array.isArray(payload.subagents) ? payload.subagents.filter((s) => s && s.status === "running").map((s) => typeof s.role === "string" && s.role.trim() !== "" ? s.role.trim() : typeof s.name === "string" ? s.name.trim() : "").filter(Boolean) : [];
       activity = collectActivity(payload.conversation_id, {
         homedir: summaryDeps.homedir,
         brainDir: summaryDeps.brainDir,

@@ -122,7 +122,8 @@ export function renderStatusline(
       const runningSubagentNames = Array.isArray(payload.subagents)
         ? payload.subagents
             .filter(s => s && s.status === "running")
-            .flatMap(s => [s.role, s.name].filter((v): v is string => typeof v === "string" && v.trim() !== ""))
+            .map(s => (typeof s.role === "string" && s.role.trim() !== "" ? s.role.trim() : typeof s.name === "string" ? s.name.trim() : ""))
+            .filter(Boolean)
         : [];
       activity = collectActivity(payload.conversation_id, {
         homedir: summaryDeps.homedir,
