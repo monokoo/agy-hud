@@ -33,6 +33,7 @@ export interface SubagentActivity {
   id?: string;
   role: string;
   typeName?: string;
+  prompt?: string;
   title: string;
   status: SubagentStatus;
   model?: string;
@@ -96,7 +97,7 @@ const genericSubagentRoles = new Set([
   "helper"
 ]);
 
-function extractConcisePromptTitle(prompt: string): string {
+export function extractConcisePromptTitle(prompt: string): string {
   const lines = prompt
     .split(/\r?\n/)
     .map(l => l.trim())
@@ -478,6 +479,7 @@ export function parseTranscriptActivity(
       const sub: TrackedSubagent = {
         role: sanitizeTitleText(role || typeName || "subagent"),
         typeName: sanitizeTitleText(typeName) || undefined,
+        prompt: sanitizeTitleText(prompt) || undefined,
         title: buildSubagentTitle(role, typeName, prompt),
         status: "running",
         model: reqModel && reqModel !== "inherit" ? reqModel : undefined,
@@ -532,6 +534,7 @@ export function parseTranscriptActivity(
       const sub: TrackedSubagent = {
         role: sanitizeTitleText(name || "worker"),
         typeName: "swarm",
+        prompt: sanitizeTitleText(brief) || undefined,
         title: buildSubagentTitle(name, "swarm", brief),
         status: "running",
         model: reqModel && reqModel !== "inherit" ? reqModel : undefined,
@@ -694,7 +697,8 @@ export function collectActivity(conversationId: unknown, opts: CollectActivityOp
     if (!sub.id) continue;
     const isRunning =
       sub.status === "running" ||
-      runningNames.has(sub.role.toLowerCase());
+      runningNames.has(sub.role.toLowerCase()) ||
+      (sub.prompt !== undefined && runningNames.has(sub.prompt.toLowerCase()));
     if (!isRunning && (isIdle || (toolsScope === "turn" && sub.inCurrentTurn === false))) {
       continue;
     }

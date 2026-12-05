@@ -291,5 +291,7 @@ test("buildSubagentTitle uses concise Role as title and falls back to cleaned Pr
   const snap = parseTranscriptActivity(transcript, { agentState: "tool_use" });
   assert.equal(snap.subagents.length, 2);
   assert.equal(snap.subagents[0].title, "Auth Flow Auditor");
+  assert.equal(snap.subagents[0].prompt, "Read /a/b/auth.ts and check every route.");
   assert.equal(snap.subagents[1].title, "Investigate Cache Eviction");
+  assert.equal(snap.subagents[1].prompt, "# Investigate Cache Eviction Check /a/b/cache.ts in detail.");
 });

@@ -488,3 +488,98 @@ test("mergeSubagents matches most recent same-role subagent, never crosses disti
   ));
   assert.ok(!emptyLive.includes("Agent:"), emptyLive);
 });
+
+test("mergeSubagents hides unmatched historical completed agents, matches CLI prompt-in-role, and keeps deterministic order", () => {
+  const config = {
+    ...defaultConfig(),
+    color: false,
+    showAgents: true,
+    toolsScope: "turn" as const
+  };
+  const currentPrompt = "Inspect /Users/me/repo/src/statusline.ts and verify ordering.\nCheck edge cases too.";
+  const transcriptSubs = [
+    {
+      id: "sub-old",
+      role: "Researcher",
+      typeName: "research",
+      prompt: "Old task prompt from turn 1",
+      title: "Researcher",
+      status: "completed" as const,
+      model: "gemini-3.5-flash-lite",
+      startedAtMs: Date.parse("2026-12-04T16:00:00Z"),
+      endedAtMs: Date.parse("2026-12-04T16:00:05Z"),
+      totalTokens: 5000,
+      inCurrentTurn: false
+    },
+    {
+      id: "sub-cur-1",
+      role: "Code Auditor",
+      typeName: "research",
+      prompt: "Inspect /Users/me/repo/src/statusline.ts and verify ordering. Check edge cases too.",
+      title: "Code Auditor",
+      status: "running" as const,
+      model: "gemini-4-neon-high",
+      startedAtMs: Date.parse("2026-12-04T18:12:00Z"),
+      totalTokens: 12000,
+      inCurrentTurn: true
+    },
+    {
+      id: "sub-cur-2",
+      role: "Researcher",
+      typeName: "research",
+      prompt: "Current researcher prompt",
+      title: "Researcher",
+      status: "running" as const,
+      model: "gemini-3.5-flash-lite",
+      startedAtMs: Date.parse("2026-12-04T18:12:05Z"),
+      totalTokens: 8000,
+      inCurrentTurn: true
+    }
+  ];
+
+  // Simulate Antigravity CLI Go-map randomized payload.subagents:
+  // - 4 historical completed agents (some scrolled past transcript tail, so unmatched)
+  // - older completed Researcher appearing BEFORE running Researcher
+  // - CLI placing raw Prompt into `role` with no `id`
+  const permA = [
+    { name: "research", role: "Historical task 1 from 2 hours ago", status: "completed" },
+    { name: "research", role: "Old task prompt from turn 1", status: "completed" },
+    { name: "research", role: "Current researcher prompt", status: "running" },
+    { name: "research", role: "Historical task 2 from 1 hour ago", status: "completed" },
+    { name: "research", role: currentPrompt, status: "running" },
+    { name: "self", role: "# Check Cache Layer\nInspect /a/b/cache.ts carefully.", status: "running" },
+    { name: "research", role: "Historical task 3 from 30m ago", status: "completed" }
+  ];
+  const permB = [permA[5], permA[4], permA[6], permA[0], permA[2], permA[3], permA[1]];
+
+  const renderWith = (subagents: Payload["subagents"]) =>
+    strip(render(
+      basePayload({ agent_state: "tool_use", terminal_width: 140, subagents }),
+      {
+        config,
+        activity: {
+          runningTools: [],
+          completedTools: [],
+          skills: [],
+          mcps: [],
+          steps: null,
+          subagents: transcriptSubs
+        },
+        now: new Date("2026-12-04T18:12:15Z")
+      }
+    ))
+      .split("\n")
+      .filter(l => l.includes("Agent:"));
+
+  const linesA = renderWith(permA);
+  const linesB = renderWith(permB);
+
+  // Order must be identical across random Go-map permutations.
+  assert.deepEqual(linesA, linesB);
+  // Only the 3 live running agents appear; all 4 historical completed agents are hidden.
+  assert.deepEqual(linesA, [
+    "◐Agent:Code Auditor|4 Neon High|15s|12k",
+    "◐Agent:Researcher|3.5 Flash Lite|10s|8k",
+    "◐Agent:Check Cache Layer|4 Neon High"
+  ]);
+});

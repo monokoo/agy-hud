@@ -3,7 +3,7 @@ import { truncateColumns, visibleLen } from "./ansi";
 import { Cache, CachedQuotaBucket, formatQuotaAmount, isUnsetResetTime, matchModel, usagePercent as quotaUsagePercent, validQuotaAmount } from "./quota";
 import { sanitizeTitleText } from "./summary";
 import type { TokenMetrics } from "./tokenMetrics";
-import type { ActivitySnapshot, SubagentActivity, SubagentStatus } from "./activity";
+import { extractConcisePromptTitle, type ActivitySnapshot, type SubagentActivity, type SubagentStatus } from "./activity";
 import type { WorkspaceEnv } from "./workspaceEnv";
 import path from "node:path";
 
@@ -636,85 +636,161 @@ function filterVisibleSubagents(subagents: SubagentActivity[], payload: Payload,
   });
 }
 
+function subagentStatusRank(status: SubagentStatus): number {
+  if (status === "running") return 0;
+  if (status === "failed") return 1;
+  return 2;
+}
+
+function compareLex(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+interface OrderedSubagent {
+  sub: SubagentActivity;
+  transcriptOrder: number;
+}
+
+function sortSubagents(items: OrderedSubagent[]): SubagentActivity[] {
+  return items
+    .slice()
+    .sort((a, b) => {
+      const rankDiff = subagentStatusRank(a.sub.status) - subagentStatusRank(b.sub.status);
+      if (rankDiff !== 0) return rankDiff;
+      const aStart = a.sub.startedAtMs;
+      const bStart = b.sub.startedAtMs;
+      if (aStart !== undefined && bStart !== undefined && aStart !== bStart) {
+        return aStart - bStart;
+      }
+      if (aStart !== undefined && bStart === undefined) return -1;
+      if (aStart === undefined && bStart !== undefined) return 1;
+      if (a.transcriptOrder !== b.transcriptOrder) {
+        return a.transcriptOrder - b.transcriptOrder;
+      }
+      return (
+        compareLex(a.sub.role.toLowerCase(), b.sub.role.toLowerCase()) ||
+        compareLex(a.sub.title.toLowerCase(), b.sub.title.toLowerCase()) ||
+        compareLex(a.sub.model ?? "", b.sub.model ?? "") ||
+        compareLex(a.sub.id ?? "", b.sub.id ?? "")
+      );
+    })
+    .map(item => item.sub);
+}
+
 function mergeSubagents(payload: Payload, activity: ActivitySnapshot | null, config: Config): SubagentActivity[] {
   const fromTranscript = (activity?.subagents ?? []).map(s => ({ ...s }));
   // When CLI explicitly provides payload.subagents (even empty []), treat it as the authoritative
   // live list so stale/killed transcript subagents cannot appear as phantom running agents.
   if (!Array.isArray(payload.subagents)) {
-    return filterVisibleSubagents(fromTranscript, payload, config);
+    const visible = filterVisibleSubagents(fromTranscript, payload, config);
+    return sortSubagents(visible.map((sub, idx) => ({ sub, transcriptOrder: idx })));
   }
   if (payload.subagents.length === 0) {
     return [];
   }
+
+  // Antigravity CLI iterates a Go map when serializing payload.subagents, so the incoming order is
+  // randomized on every redraw. Normalize and order candidates deterministically (running first)
+  // before matching against transcript entries so a completed entry can never steal a running one's
+  // transcript metadata.
+  const candidates = payload.subagents
+    .filter((p): p is NonNullable<Payload["subagents"]>[number] => Boolean(p && typeof p === "object"))
+    .map(p => {
+      const pId = sanitizeTitleText(p.conversation_id || p.id || "");
+      const rawRole = typeof p.role === "string" ? p.role : "";
+      const pRole = sanitizeTitleText(rawRole);
+      const pName = sanitizeTitleText(p.name || "");
+      const pModel = sanitizeTitleText(p.model || "");
+      const payloadTitle = sanitizeTitleText(p.title || p.task || "");
+      const status = normalizeSubagentStatus(p.status);
+      return { pId, rawRole, pRole, pName, pModel, payloadTitle, status };
+    })
+    .filter(c => Boolean(c.pRole || c.pName || c.pId))
+    .sort((a, b) =>
+      subagentStatusRank(a.status) - subagentStatusRank(b.status) ||
+      compareLex(a.pId, b.pId) ||
+      compareLex(a.pRole.toLowerCase(), b.pRole.toLowerCase()) ||
+      compareLex(a.pName.toLowerCase(), b.pName.toLowerCase()) ||
+      compareLex(a.pModel, b.pModel)
+    );
+
   const used = new Set<number>();
-  const merged: SubagentActivity[] = [];
-  for (const p of payload.subagents) {
-    if (!p || typeof p !== "object") continue;
-    const pId = sanitizeTitleText(p.conversation_id || p.id || "");
-    const pRole = sanitizeTitleText(p.role || "");
-    const pName = sanitizeTitleText(p.name || "");
-    const fallbackLabel = pRole || pName;
-    if (!fallbackLabel && !pId) continue;
-    const status = normalizeSubagentStatus(p.status);
+  const findNewestUnused = (
+    status: SubagentStatus,
+    predicate: (entry: SubagentActivity) => boolean
+  ): number => {
+    for (let i = fromTranscript.length - 1; i >= 0; i -= 1) {
+      if (used.has(i)) continue;
+      if (fromTranscript[i].status === status && predicate(fromTranscript[i])) return i;
+    }
+    for (let i = fromTranscript.length - 1; i >= 0; i -= 1) {
+      if (used.has(i)) continue;
+      if (predicate(fromTranscript[i])) return i;
+    }
+    return -1;
+  };
+
+  const merged: OrderedSubagent[] = [];
+  for (const c of candidates) {
     let matchIdx = -1;
     // Pass 1: exact conversation ID match.
-    if (pId) {
-      for (let i = fromTranscript.length - 1; i >= 0; i -= 1) {
-        if (used.has(i)) continue;
-        if (fromTranscript[i].id === pId) {
-          matchIdx = i;
-          break;
-        }
-      }
+    if (c.pId) {
+      matchIdx = findNewestUnused(c.status, s => s.id === c.pId);
     }
-    // Pass 2: exact role match, preferring the most recent matching subagent (and current turn first).
-    if (matchIdx < 0 && pRole) {
-      const targetRole = pRole.toLowerCase();
-      for (let i = fromTranscript.length - 1; i >= 0; i -= 1) {
-        if (used.has(i)) continue;
-        if (fromTranscript[i].role.toLowerCase() === targetRole) {
-          matchIdx = i;
-          break;
-        }
-      }
+    // Pass 2: exact role match, preferring same status and most recent entry.
+    if (matchIdx < 0 && c.pRole) {
+      const targetRole = c.pRole.toLowerCase();
+      matchIdx = findNewestUnused(c.status, s => s.role.toLowerCase() === targetRole);
     }
-    // Pass 3: exact name match against role only (never match loosely by generic typeName like "research"
-    // when a distinct role is present, which would misattribute an earlier subagent's title/tokens).
-    if (matchIdx < 0 && !pRole && pName) {
-      const targetName = pName.toLowerCase();
-      for (let i = fromTranscript.length - 1; i >= 0; i -= 1) {
-        if (used.has(i)) continue;
-        if (fromTranscript[i].role.toLowerCase() === targetName) {
-          matchIdx = i;
-          break;
-        }
-      }
+    // Pass 3: exact prompt match (Antigravity CLI populates payload.subagents[].role with subagent Prompt).
+    if (matchIdx < 0 && c.pRole) {
+      const targetPrompt = c.pRole.toLowerCase();
+      matchIdx = findNewestUnused(c.status, s => s.prompt !== undefined && s.prompt.toLowerCase() === targetPrompt);
     }
+    // Pass 4: exact name match against role only when role is absent (never match loosely by generic
+    // typeName like "research" when a distinct role is present).
+    if (matchIdx < 0 && !c.pRole && c.pName) {
+      const targetName = c.pName.toLowerCase();
+      matchIdx = findNewestUnused(c.status, s => s.role.toLowerCase() === targetName);
+    }
+
     if (matchIdx >= 0) {
       used.add(matchIdx);
       const matched = fromTranscript[matchIdx];
-      const payloadTitle = sanitizeTitleText(p.title || p.task || "");
       merged.push({
-        ...matched,
-        title: payloadTitle || matched.title,
-        model: matched.model || sanitizeTitleText(p.model || "") || undefined,
-        status
+        sub: {
+          ...matched,
+          title: c.payloadTitle || matched.title,
+          model: matched.model || c.pModel || undefined,
+          status: c.status
+        },
+        transcriptOrder: matchIdx
       });
     } else {
-      const payloadTitle = sanitizeTitleText(p.title || p.task || "");
-      const titleText = payloadTitle
-        ? (pRole && !payloadTitle.toLowerCase().startsWith(pRole.toLowerCase()) ? `${pRole}: ${payloadTitle}` : payloadTitle)
+      const cleanedRole = c.rawRole ? extractConcisePromptTitle(c.rawRole) || c.pRole : "";
+      const fallbackLabel = cleanedRole || c.pName;
+      const titleText = c.payloadTitle
+        ? (fallbackLabel && !c.payloadTitle.toLowerCase().startsWith(fallbackLabel.toLowerCase())
+          ? `${fallbackLabel}: ${c.payloadTitle}`
+          : c.payloadTitle)
         : fallbackLabel;
       merged.push({
-        id: pId || undefined,
-        role: fallbackLabel || "subagent",
-        title: titleText,
-        model: sanitizeTitleText(p.model || "") || undefined,
-        status
+        sub: {
+          id: c.pId || undefined,
+          role: fallbackLabel || "subagent",
+          title: titleText,
+          model: c.pModel || undefined,
+          status: c.status,
+          // Unmatched completed entries come from session-lifetime CLI subagent maps (often scrolled
+          // past the transcript tail or from earlier turns); do not treat them as current-turn items.
+          inCurrentTurn: c.status === "running"
+        },
+        transcriptOrder: Number.MAX_SAFE_INTEGER
       });
     }
   }
-  return filterVisibleSubagents(merged, payload, config);
+  const visible = merged.filter(item => filterVisibleSubagents([item.sub], payload, config).length > 0);
+  return sortSubagents(visible);
 }
 
 function renderSubagentLine(

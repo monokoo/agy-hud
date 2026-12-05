@@ -122,7 +122,11 @@ export function renderStatusline(
       const runningSubagentNames = Array.isArray(payload.subagents)
         ? payload.subagents
             .filter(s => s && s.status === "running")
-            .map(s => (typeof s.role === "string" && s.role.trim() !== "" ? s.role.trim() : typeof s.name === "string" ? s.name.trim() : ""))
+            .map(s => {
+              const role = typeof s.role === "string" ? sanitizeTitleText(s.role) : "";
+              if (role) return role;
+              return typeof s.name === "string" ? sanitizeTitleText(s.name) : "";
+            })
             .filter(Boolean)
         : [];
       activity = collectActivity(payload.conversation_id, {
