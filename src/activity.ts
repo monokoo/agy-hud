@@ -71,7 +71,7 @@ interface RawToolCall {
 
 const defaultMaxBytes = 2 * 1024 * 1024;
 const subagentMaxBytes = 256 * 1024;
-const maxEnrichedSubagents = 6;
+const maxEnrichedSubagents = 16;
 
 function parseIsoMs(raw: unknown): number | undefined {
   if (typeof raw !== "string" || raw.trim() === "") return undefined;
@@ -102,20 +102,54 @@ export function isGenericSubagentRole(role: string): boolean {
   return clean === "" || genericSubagentRoles.has(clean);
 }
 
+const genericPromptHeadings = new Set([
+  "goal",
+  "task",
+  "objective",
+  "context",
+  "background",
+  "instructions",
+  "overview",
+  "summary",
+  "prompt",
+  "requirements",
+  "scope",
+  "目标",
+  "任务",
+  "背景",
+  "说明",
+  "要求",
+  "概览"
+]);
+
+function stripHeadingSyntax(line: string): string {
+  return line.replace(/^#{1,4}\s+/, "").replace(/[:：]\s*$/, "").trim();
+}
+
 export function extractConcisePromptTitle(prompt: string): string {
   const lines = prompt
     .split(/\r?\n/)
     .map(l => l.trim())
     .filter(l => l !== "" && !l.startsWith("```"));
   if (lines.length === 0) return "";
-  const heading = lines.find(l => /^#{1,4}\s+\S/.test(l));
-  const raw = heading ? heading.replace(/^#{1,4}\s+/, "") : lines[0];
+  const heading = lines.find(l => {
+    if (!/^#{1,4}\s+\S/.test(l)) return false;
+    const text = stripHeadingSyntax(l).toLowerCase();
+    return text !== "" && !genericPromptHeadings.has(text);
+  });
+  const firstMeaningful = lines.find(l => {
+    const text = stripHeadingSyntax(l).toLowerCase();
+    return text !== "" && !genericPromptHeadings.has(text);
+  });
+  const raw = heading ? heading.replace(/^#{1,4}\s+/, "") : (firstMeaningful ?? lines[0]).replace(/^#{1,4}\s+/, "");
   let cleaned = shortenPathsInText(raw.replace(/https?:\/\/(?:www\.)?/gi, ""));
   // Strip inline markdown emphasis and code ticks so fallback labels stay readable in the HUD.
   cleaned = cleaned.replace(/\*\*([^*]+)\*\*/g, "$1").replace(/`([^`]+)`/g, "$1");
   // Trim trailing explanation after first sentence delimiter so it reads like a title, not a command script.
   cleaned = cleaned.split(/(?:[。；]|(?:\.\s+|;\s+))/)[0] ?? cleaned;
   cleaned = cleaned
+    .replace(/^[-*•]\s+/, "")
+    .replace(/^(?:(?:task|goal|objective)\s*:\s*|(?:任务|目标)[：:]\s*)/i, "")
     .replace(/^(?:please\s+|you\s+own\s+|your\s+task\s+is\s+(?:to\s+)?|帮我|请你?|麻烦)/i, "")
     .replace(/^[-*•]\s+/, "");
   return sanitizeTitleText(cleaned);
@@ -534,17 +568,58 @@ export function parseTranscriptActivity(
       }
       return undefined;
     }
+    if (rawName === "swarm" && stringArg(tc.args, ["action"]) === "model") {
+      const name = sanitizeTitleText(stringArg(tc.args, ["name"])).toLowerCase();
+      const nextModel = stringArg(tc.args, ["model"]);
+      if (name && nextModel && nextModel.toLowerCase() !== "inherit") {
+        for (let i = trackedSubagents.length - 1; i >= 0; i -= 1) {
+          const sub = trackedSubagents[i];
+          if (sub.typeName === "swarm" && sub.role.toLowerCase() === name) {
+            sub.model = nextModel;
+            break;
+          }
+        }
+      }
+      return undefined;
+    }
     if (rawName === "swarm" && stringArg(tc.args, ["action"]) === "add") {
-      const name = stringArg(tc.args, ["name"]);
+      const baseName = sanitizeTitleText(stringArg(tc.args, ["name"]) || "worker");
       const brief = stringArg(tc.args, ["brief"]);
       const reqModel = stringArg(tc.args, ["model"]);
+      const decodedTasks = decodeArg(tc.args?.tasks);
+      const rawN = decodeArg(tc.args?.n);
+      const shardCount = Array.isArray(decodedTasks) && decodedTasks.length > 0
+        ? Math.min(decodedTasks.length, 32)
+        : (typeof rawN === "number" && Number.isFinite(rawN) && rawN > 1 ? Math.min(Math.trunc(rawN), 32) : 0);
+      if (shardCount > 0) {
+        let firstSub: TrackedSubagent | undefined;
+        for (let i = 0; i < shardCount; i += 1) {
+          const shardName = `${baseName}-${i + 1}`;
+          const taskSlice = Array.isArray(decodedTasks) && typeof decodedTasks[i] === "string"
+            ? decodedTasks[i] as string
+            : brief;
+          const sub: TrackedSubagent = {
+            role: shardName,
+            typeName: "swarm",
+            prompt: sanitizeTitleText(taskSlice || brief) || undefined,
+            title: buildSubagentTitle(shardName, "swarm", taskSlice || brief),
+            status: "running",
+            model: reqModel && reqModel.toLowerCase() !== "inherit" ? reqModel : undefined,
+            startedAtMs: createdAtMs,
+            turnIndex
+          };
+          trackedSubagents.push(sub);
+          if (!firstSub) firstSub = sub;
+        }
+        return firstSub;
+      }
       const sub: TrackedSubagent = {
-        role: sanitizeTitleText(name || "worker"),
+        role: baseName,
         typeName: "swarm",
         prompt: sanitizeTitleText(brief) || undefined,
-        title: buildSubagentTitle(name, "swarm", brief),
+        title: buildSubagentTitle(baseName, "swarm", brief),
         status: "running",
-        model: reqModel && reqModel !== "inherit" ? reqModel : undefined,
+        model: reqModel && reqModel.toLowerCase() !== "inherit" ? reqModel : undefined,
         startedAtMs: createdAtMs,
         turnIndex
       };

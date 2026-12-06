@@ -295,3 +295,43 @@ test("buildSubagentTitle uses concise Role as title and falls back to cleaned Pr
   assert.equal(snap.subagents[1].title, "Investigate Cache Eviction");
   assert.equal(snap.subagents[1].prompt, "# Investigate Cache Eviction Check /a/b/cache.ts in detail.");
 });
+
+test("parseTranscriptActivity expands sharded swarm add, updates swarm model, skips generic headings, and keeps >6 subagents", () => {
+  const transcript = [
+    line({ step_index: 0, type: "USER_INPUT", content: "<USER_REQUEST>run swarm</USER_REQUEST>" }),
+    line({
+      step_index: 1,
+      type: "PLANNER_RESPONSE",
+      created_at: "2026-12-06T07:00:00Z",
+      tool_calls: [
+        { name: "swarm", args: { action: '"add"', name: '"shard"', tasks: '["fix alpha","fix beta"]', model: '"gemini-4-neon-xhigh"' } },
+        { name: "swarm", args: { action: '"add"', name: '"worker"', n: "2", brief: '"run checks"', model: '"gemini-4-neon-high"' } },
+        { name: "invoke_subagent", args: { Role: '"self"', TypeName: '"self"', Prompt: JSON.stringify("## Goal\nInvestigate `cache.ts` race condition") } },
+        { name: "invoke_subagent", args: { Role: '"self"', TypeName: '"self"', Prompt: '"Task: **Verify** migration script before deploy"' } },
+        { name: "invoke_subagent", args: { Role: '"Batch 01"', TypeName: '"judge"', Prompt: '"b1"' } },
+        { name: "invoke_subagent", args: { Role: '"Batch 02"', TypeName: '"judge"', Prompt: '"b2"' } },
+        { name: "invoke_subagent", args: { Role: '"Batch 03"', TypeName: '"judge"', Prompt: '"b3"' } },
+        { name: "invoke_subagent", args: { Role: '"Batch 04"', TypeName: '"judge"', Prompt: '"b4"' } }
+      ]
+    }),
+    line({
+      step_index: 2,
+      type: "PLANNER_RESPONSE",
+      created_at: "2026-12-06T07:02:00Z",
+      tool_calls: [
+        { name: "swarm", args: { action: '"model"', name: '"shard-1"', model: '"gemini-4-hydrogen-high"' } }
+      ]
+    })
+  ].join("\n");
+
+  const snap = parseTranscriptActivity(transcript, { agentState: "working" });
+  assert.equal(snap.subagents.length, 10);
+  const shard1 = snap.subagents.find(s => s.role === "shard-1");
+  const shard2 = snap.subagents.find(s => s.role === "shard-2");
+  const worker2 = snap.subagents.find(s => s.role === "worker-2");
+  assert.equal(shard1?.model, "gemini-4-hydrogen-high");
+  assert.equal(shard2?.model, "gemini-4-neon-xhigh");
+  assert.equal(worker2?.typeName, "swarm");
+  assert.equal(snap.subagents[4].title, "Investigate cache.ts race condition");
+  assert.equal(snap.subagents[5].title, "Verify migration script before deploy");
+});

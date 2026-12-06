@@ -1188,7 +1188,7 @@ var import_node_fs7 = __toESM(require("node:fs"));
 var import_node_path5 = __toESM(require("node:path"));
 var defaultMaxBytes = 2 * 1024 * 1024;
 var subagentMaxBytes = 256 * 1024;
-var maxEnrichedSubagents = 6;
+var maxEnrichedSubagents = 16;
 function parseIsoMs(raw) {
   if (typeof raw !== "string" || raw.trim() === "") return void 0;
   const ms = Date.parse(raw);
@@ -1214,15 +1214,45 @@ function isGenericSubagentRole(role) {
   const clean = role.trim().toLowerCase();
   return clean === "" || genericSubagentRoles.has(clean);
 }
+var genericPromptHeadings = /* @__PURE__ */ new Set([
+  "goal",
+  "task",
+  "objective",
+  "context",
+  "background",
+  "instructions",
+  "overview",
+  "summary",
+  "prompt",
+  "requirements",
+  "scope",
+  "\u76EE\u6807",
+  "\u4EFB\u52A1",
+  "\u80CC\u666F",
+  "\u8BF4\u660E",
+  "\u8981\u6C42",
+  "\u6982\u89C8"
+]);
+function stripHeadingSyntax(line) {
+  return line.replace(/^#{1,4}\s+/, "").replace(/[:：]\s*$/, "").trim();
+}
 function extractConcisePromptTitle(prompt) {
   const lines = prompt.split(/\r?\n/).map((l) => l.trim()).filter((l) => l !== "" && !l.startsWith("```"));
   if (lines.length === 0) return "";
-  const heading = lines.find((l) => /^#{1,4}\s+\S/.test(l));
-  const raw = heading ? heading.replace(/^#{1,4}\s+/, "") : lines[0];
+  const heading = lines.find((l) => {
+    if (!/^#{1,4}\s+\S/.test(l)) return false;
+    const text = stripHeadingSyntax(l).toLowerCase();
+    return text !== "" && !genericPromptHeadings.has(text);
+  });
+  const firstMeaningful = lines.find((l) => {
+    const text = stripHeadingSyntax(l).toLowerCase();
+    return text !== "" && !genericPromptHeadings.has(text);
+  });
+  const raw = heading ? heading.replace(/^#{1,4}\s+/, "") : (firstMeaningful ?? lines[0]).replace(/^#{1,4}\s+/, "");
   let cleaned = shortenPathsInText(raw.replace(/https?:\/\/(?:www\.)?/gi, ""));
   cleaned = cleaned.replace(/\*\*([^*]+)\*\*/g, "$1").replace(/`([^`]+)`/g, "$1");
   cleaned = cleaned.split(/(?:[。；]|(?:\.\s+|;\s+))/)[0] ?? cleaned;
-  cleaned = cleaned.replace(/^(?:please\s+|you\s+own\s+|your\s+task\s+is\s+(?:to\s+)?|帮我|请你?|麻烦)/i, "").replace(/^[-*•]\s+/, "");
+  cleaned = cleaned.replace(/^[-*•]\s+/, "").replace(/^(?:(?:task|goal|objective)\s*:\s*|(?:任务|目标)[：:]\s*)/i, "").replace(/^(?:please\s+|you\s+own\s+|your\s+task\s+is\s+(?:to\s+)?|帮我|请你?|麻烦)/i, "").replace(/^[-*•]\s+/, "");
   return sanitizeTitleText(cleaned);
 }
 function buildSubagentTitle(role, typeName, prompt) {
@@ -1585,17 +1615,54 @@ function parseTranscriptActivity(text, opts = {}) {
       }
       return void 0;
     }
+    if (rawName === "swarm" && stringArg(tc.args, ["action"]) === "model") {
+      const name = sanitizeTitleText(stringArg(tc.args, ["name"])).toLowerCase();
+      const nextModel = stringArg(tc.args, ["model"]);
+      if (name && nextModel && nextModel.toLowerCase() !== "inherit") {
+        for (let i = trackedSubagents.length - 1; i >= 0; i -= 1) {
+          const sub = trackedSubagents[i];
+          if (sub.typeName === "swarm" && sub.role.toLowerCase() === name) {
+            sub.model = nextModel;
+            break;
+          }
+        }
+      }
+      return void 0;
+    }
     if (rawName === "swarm" && stringArg(tc.args, ["action"]) === "add") {
-      const name = stringArg(tc.args, ["name"]);
+      const baseName = sanitizeTitleText(stringArg(tc.args, ["name"]) || "worker");
       const brief = stringArg(tc.args, ["brief"]);
       const reqModel = stringArg(tc.args, ["model"]);
+      const decodedTasks = decodeArg(tc.args?.tasks);
+      const rawN = decodeArg(tc.args?.n);
+      const shardCount = Array.isArray(decodedTasks) && decodedTasks.length > 0 ? Math.min(decodedTasks.length, 32) : typeof rawN === "number" && Number.isFinite(rawN) && rawN > 1 ? Math.min(Math.trunc(rawN), 32) : 0;
+      if (shardCount > 0) {
+        let firstSub;
+        for (let i = 0; i < shardCount; i += 1) {
+          const shardName = `${baseName}-${i + 1}`;
+          const taskSlice = Array.isArray(decodedTasks) && typeof decodedTasks[i] === "string" ? decodedTasks[i] : brief;
+          const sub2 = {
+            role: shardName,
+            typeName: "swarm",
+            prompt: sanitizeTitleText(taskSlice || brief) || void 0,
+            title: buildSubagentTitle(shardName, "swarm", taskSlice || brief),
+            status: "running",
+            model: reqModel && reqModel.toLowerCase() !== "inherit" ? reqModel : void 0,
+            startedAtMs: createdAtMs,
+            turnIndex
+          };
+          trackedSubagents.push(sub2);
+          if (!firstSub) firstSub = sub2;
+        }
+        return firstSub;
+      }
       const sub = {
-        role: sanitizeTitleText(name || "worker"),
+        role: baseName,
         typeName: "swarm",
         prompt: sanitizeTitleText(brief) || void 0,
-        title: buildSubagentTitle(name, "swarm", brief),
+        title: buildSubagentTitle(baseName, "swarm", brief),
         status: "running",
-        model: reqModel && reqModel !== "inherit" ? reqModel : void 0,
+        model: reqModel && reqModel.toLowerCase() !== "inherit" ? reqModel : void 0,
         startedAtMs: createdAtMs,
         turnIndex
       };
@@ -2180,31 +2247,48 @@ function renderNamedListLine(label, names, enabled, config, width) {
   const joined = names.join(", ");
   return `${prefix}${colorize(clipText(joined, avail), colorCyan, c)}`;
 }
-function formatSubagentModel(raw, payload) {
-  const value = raw?.trim() || "";
-  if (value === "" || value === "inherit") {
-    const parent = payload.model?.display_name || payload.model?.id || "";
-    return parent ? shortModelName(parent, payload.model?.effort) : "";
-  }
-  const aliasMap = /* @__PURE__ */ new Map([
-    ["flash_lite", "Flash Lite"],
-    ["flash-lite", "Flash Lite"],
-    ["flash", "Flash"],
-    ["pro", "Pro"]
-  ]);
-  const aliased = aliasMap.get(value.toLowerCase());
+var subagentModelAliases = /* @__PURE__ */ new Map([
+  ["flash_lite", "Flash Lite"],
+  ["flash-lite", "Flash Lite"],
+  ["flash", "Flash"],
+  ["pro", "Pro"]
+]);
+function normalizeSubagentModelString(raw, effort) {
+  const value = raw.trim();
+  if (value === "") return "";
+  const aliased = subagentModelAliases.get(value.toLowerCase());
   if (aliased) return aliased;
+  const placeholderMatch = value.match(/^MODEL_PLACEHOLDER_([A-Za-z0-9]+)$/i);
+  if (placeholderMatch && placeholderMatch[1]) {
+    return placeholderMatch[1].toUpperCase();
+  }
+  if (/^MODEL_[A-Z0-9_]+$/.test(value)) {
+    const trimmed = value.replace(/^MODEL_(?:GOOGLE_)?(?:GEMINI_)?/, "").replace(/_/g, " ");
+    return shortModelName(trimmed, effort);
+  }
   if (/^[a-z0-9._-]+$/i.test(value) && value.includes("-")) {
-    const cleaned = value.replace(/^(?:gemini|claude)-/i, "").split("-").filter(Boolean).map((part) => {
+    const cleaned = value.replace(/^(?:gemini|claude)-/i, "").replace(/\bextra-high\b/gi, "xhigh").replace(/\b(\d+)-(\d+)\b/g, "$1.$2").split("-").filter(Boolean).map((part) => {
       const low = part.toLowerCase();
       if (low === "medium") return "Med";
       if (low === "xhigh") return "XHigh";
       if (/^\d/.test(part)) return part;
       return title(part);
     }).join(" ");
-    return shortModelName(cleaned);
+    return shortModelName(cleaned, effort);
   }
-  return shortModelName(value);
+  const normalized = value.replace(/\bextra[\s-]+high\b/gi, "XHigh").replace(/\bx[\s-]?high\b/gi, "XHigh").replace(/\bmedium\b/gi, "Med");
+  return shortModelName(normalized, effort);
+}
+function stripEffortSuffix(modelLabel) {
+  return modelLabel.replace(/\s+(?:minimal|low|med|medium|high|xhigh|max)$/i, "").trim().toLowerCase();
+}
+function formatSubagentModel(raw, payload) {
+  const value = raw?.trim() || "";
+  if (value === "" || value.toLowerCase() === "inherit") {
+    const parent = payload.model?.display_name || payload.model?.id || "";
+    return parent ? normalizeSubagentModelString(parent, payload.model?.effort) : "";
+  }
+  return normalizeSubagentModelString(value);
 }
 function formatSubagentDuration(startedAtMs, endedAtMs, status, nowMs) {
   if (startedAtMs === void 0 || !Number.isFinite(startedAtMs)) return "";
@@ -2222,8 +2306,20 @@ function formatSubagentDuration(startedAtMs, endedAtMs, status, nowMs) {
   return mins > 0 ? `${hrs}h${mins}m` : `${hrs}h`;
 }
 function normalizeSubagentStatus(raw) {
-  if (raw === "running" || raw === "completed" || raw === "failed") return raw;
-  return "completed";
+  if (typeof raw !== "string") return "completed";
+  switch (raw.trim().toLowerCase()) {
+    case "running":
+    case "working":
+    case "thinking":
+    case "tool_use":
+    case "in_progress":
+      return "running";
+    case "failed":
+    case "error":
+      return "failed";
+    default:
+      return "completed";
+  }
 }
 function filterVisibleSubagents(subagents, payload, config) {
   const normalizedState = typeof payload.agent_state === "string" ? payload.agent_state.toLowerCase() : "";
@@ -2260,22 +2356,22 @@ function sortSubagents(items) {
     return compareLex(a.sub.role.toLowerCase(), b.sub.role.toLowerCase()) || compareLex(a.sub.title.toLowerCase(), b.sub.title.toLowerCase()) || compareLex(a.sub.model ?? "", b.sub.model ?? "") || compareLex(a.sub.id ?? "", b.sub.id ?? "");
   }).map((item) => item.sub);
 }
-function extractSwarmWorkerName(rawName) {
+function extractSubagentDisplayName(rawName) {
   const clean = sanitizeTitleText(rawName);
   if (!clean) return "";
-  const swarmMatch = clean.match(/(?:^|:\s*)swarm\s+worker\s*\(([^()]+)\)\s*$/i);
+  const swarmMatch = clean.match(/(?:^|:\s*)swarm\s+worker\s*\((.+)\)\s*$/i);
   if (swarmMatch && swarmMatch[1]) {
     return sanitizeTitleText(swarmMatch[1]);
   }
-  const workerPrefix = clean.match(/^worker\s*:\s*(.+)$/i);
-  if (workerPrefix && workerPrefix[1]) {
-    const rest = sanitizeTitleText(workerPrefix[1]);
+  const prefixed = clean.match(/^(?:worker|self|research|agent|subagent)\s*:\s*(.+)$/i);
+  if (prefixed && prefixed[1]) {
+    const rest = sanitizeTitleText(prefixed[1]);
     if (rest && !isGenericSubagentRole(rest)) return rest;
   }
   return "";
 }
 function modelHasEffort(raw) {
-  return /(?:^|[\s(_-])(minimal|low|med|medium|high|xhigh|max|thinking)(?:$|[\s)_-])/i.test(raw);
+  return /(?:^|[\s(_-])(minimal|low|med|medium|(?:extra[\s-]+)?high|x[\s-]?high|max|thinking)(?:$|[\s)_-])/i.test(raw);
 }
 function chooseSubagentModel(transcriptModel, payloadModel) {
   const t = transcriptModel?.trim() || "";
@@ -2283,11 +2379,20 @@ function chooseSubagentModel(transcriptModel, payloadModel) {
   const tValid = t !== "" && t.toLowerCase() !== "inherit";
   const pValid = p !== "" && p.toLowerCase() !== "inherit";
   if (tValid && pValid) {
-    if (modelHasEffort(p) && !modelHasEffort(t)) return p;
-    return t;
+    const tIsAlias = subagentModelAliases.has(t.toLowerCase());
+    const pIsAlias = subagentModelAliases.has(p.toLowerCase());
+    if (modelHasEffort(p)) return p;
+    if (modelHasEffort(t) && !tIsAlias) {
+      if (pIsAlias) return t;
+      const pBase = stripEffortSuffix(normalizeSubagentModelString(p));
+      const tBase = stripEffortSuffix(normalizeSubagentModelString(t));
+      if (pBase !== "" && pBase === tBase) return t;
+    }
+    if (pIsAlias && !tIsAlias) return t;
+    return p;
   }
-  if (tValid) return t;
   if (pValid) return p;
+  if (tValid) return t;
   return void 0;
 }
 function looksLikeRawPrompt(raw) {
@@ -2307,7 +2412,7 @@ function mergeSubagents(payload, activity, config) {
     const rawRole = typeof p.role === "string" ? p.role : "";
     const pRole = sanitizeTitleText(rawRole);
     const pName = sanitizeTitleText(p.name || "");
-    const workerName = extractSwarmWorkerName(pName);
+    const workerName = extractSubagentDisplayName(pName);
     const pModel = sanitizeTitleText(p.model || "");
     const payloadTitle = sanitizeTitleText(p.title || p.task || "");
     const status = normalizeSubagentStatus(p.status);
@@ -2315,6 +2420,12 @@ function mergeSubagents(payload, activity, config) {
   }).filter((c) => Boolean(c.pRole || c.pName || c.pId)).sort(
     (a, b) => subagentStatusRank(a.status) - subagentStatusRank(b.status) || compareLex(a.pId, b.pId) || compareLex((a.workerName || a.pName).toLowerCase(), (b.workerName || b.pName).toLowerCase()) || compareLex(a.pRole.toLowerCase(), b.pRole.toLowerCase()) || compareLex(a.pModel, b.pModel)
   );
+  const sharedNameCounts = /* @__PURE__ */ new Map();
+  for (const c of candidates) {
+    const key = (c.workerName || c.pName).toLowerCase();
+    if (!key) continue;
+    sharedNameCounts.set(key, (sharedNameCounts.get(key) ?? 0) + 1);
+  }
   const used = /* @__PURE__ */ new Set();
   const findNewestUnused = (status, predicate) => {
     for (let i = fromTranscript.length - 1; i >= 0; i -= 1) {
@@ -2364,8 +2475,10 @@ function mergeSubagents(payload, activity, config) {
       });
     } else {
       const cleanedRole = c.rawRole ? extractConcisePromptTitle(c.rawRole) || c.pRole : "";
-      const preferName = Boolean(c.workerName) || Boolean(c.pName) && !isGenericSubagentRole(c.pName) && (!c.rawRole || looksLikeRawPrompt(c.rawRole));
-      const fallbackLabel = c.workerName || (preferName ? c.pName : cleanedRole || c.pName);
+      const nameCandidate = c.workerName || c.pName;
+      const isDuplicateName = nameCandidate !== "" && (sharedNameCounts.get(nameCandidate.toLowerCase()) ?? 0) > 1;
+      const preferName = Boolean(c.workerName) || Boolean(c.pName) && !isGenericSubagentRole(c.pName) && !isDuplicateName && (!c.rawRole || looksLikeRawPrompt(c.rawRole));
+      const fallbackLabel = isDuplicateName && cleanedRole ? cleanedRole : c.workerName || (preferName ? c.pName : cleanedRole || c.pName);
       const titleText = c.payloadTitle ? fallbackLabel && !c.payloadTitle.toLowerCase().startsWith(fallbackLabel.toLowerCase()) ? `${fallbackLabel}: ${c.payloadTitle}` : c.payloadTitle : fallbackLabel;
       merged.push({
         sub: {
@@ -2375,8 +2488,8 @@ function mergeSubagents(payload, activity, config) {
           model: chooseSubagentModel(void 0, c.pModel),
           status: c.status,
           // Unmatched completed entries come from session-lifetime CLI subagent maps (often scrolled
-          // past the transcript tail or from earlier turns); do not treat them as current-turn items.
-          inCurrentTurn: c.status === "running"
+          // past the transcript tail or from earlier turns); keep running and failed items visible.
+          inCurrentTurn: c.status === "running" || c.status === "failed"
         },
         transcriptOrder: Number.MAX_SAFE_INTEGER
       });
@@ -2407,13 +2520,20 @@ function renderSubagentChip(sub, payload, parentModel, config, maxChipWidth, now
   const label = subagentChipLabel(sub);
   const lead = `${marker} `;
   const preferredLabelCap = 24;
-  for (const suffix of [modelSuffix + statsSuffix, modelSuffix, ""]) {
+  for (const [suffix, minLabel] of [
+    [modelSuffix + statsSuffix, 6],
+    [modelSuffix, 6],
+    [modelSuffix, 3]
+  ]) {
     const avail = Math.min(preferredLabelCap, maxChipWidth - visibleLen(lead) - visibleLen(suffix));
-    if (avail >= 6) {
+    if (avail >= minLabel) {
       return `${lead}${colorize(clipText(label, avail), labelColor, c)}${suffix}`;
     }
   }
-  return fit(`${lead}${colorize(label, labelColor, c)}${modelSuffix}`, maxChipWidth);
+  if (modelLabel) {
+    return fit(`${lead}${colorize(modelLabel, modelColor, c)}`, maxChipWidth);
+  }
+  return fit(`${lead}${colorize(label, labelColor, c)}`, maxChipWidth);
 }
 function renderAgentsLines(payload, activity, config, width, now) {
   if (!config.showAgents) return [];
@@ -2425,42 +2545,75 @@ function renderAgentsLines(payload, activity, config, width, now) {
   const prefix = colorize(`Agents (${subagents.length}): `, colorMuted, c);
   const sep = colorize(" \u2502 ", colorMuted, c);
   const firstLineChipCap = Math.max(12, width - visibleLen(prefix));
-  const chips = subagents.map(
-    (sub, idx) => renderSubagentChip(sub, payload, parentModel, config, idx === 0 ? firstLineChipCap : width, nowMs)
-  );
+  const renderChip = (sub, cap) => renderSubagentChip(sub, payload, parentModel, config, cap, nowMs);
   const maxLines = 2;
   const lines = [];
   let current = prefix;
   let currentHasChip = false;
   let renderedCount = 0;
-  for (let i = 0; i < chips.length; i += 1) {
-    const chip = chips[i];
+  const appendMoreIndicator = () => {
+    const remaining = subagents.length - renderedCount;
+    if (remaining <= 0) return;
+    const more = colorize(`+${remaining} more`, colorMuted, c);
+    if (visibleLen(`${current}${sep}${more}`) <= width) {
+      current = `${current}${sep}${more}`;
+    } else {
+      const avail = Math.max(4, width - visibleLen(sep) - visibleLen(more));
+      current = `${fit(current, avail)}${sep}${more}`;
+    }
+  };
+  for (let i = 0; i < subagents.length; i += 1) {
+    const isLast = i === subagents.length - 1;
+    const onFinalLine = lines.length + 1 >= maxLines;
     if (!currentHasChip) {
-      current = fit(`${current}${chip}`, width);
+      const chip2 = renderChip(subagents[i], firstLineChipCap);
+      current = fit(`${current}${chip2}`, width);
       currentHasChip = true;
       renderedCount += 1;
       continue;
     }
+    const chip = renderChip(subagents[i], width);
     const candidate = `${current}${sep}${chip}`;
-    if (visibleLen(candidate) <= width) {
+    if (!onFinalLine) {
+      if (visibleLen(candidate) <= width) {
+        current = candidate;
+        renderedCount += 1;
+        continue;
+      }
+      lines.push(current);
+      if (!isLast) {
+        const remAfter2 = subagents.length - (i + 1);
+        const moreAfter2 = colorize(`+${remAfter2} more`, colorMuted, c);
+        if (visibleLen(`${chip}${sep}${moreAfter2}`) <= width) {
+          current = chip;
+        } else {
+          const capWithMore = Math.max(12, width - visibleLen(sep) - visibleLen(moreAfter2));
+          current = fit(renderChip(subagents[i], capWithMore), capWithMore);
+        }
+      } else {
+        current = fit(chip, width);
+      }
+      currentHasChip = true;
+      renderedCount += 1;
+      continue;
+    }
+    if (isLast) {
+      if (visibleLen(candidate) <= width) {
+        current = candidate;
+        renderedCount += 1;
+        continue;
+      }
+      appendMoreIndicator();
+      break;
+    }
+    const remAfter = subagents.length - (renderedCount + 1);
+    const moreAfter = colorize(`+${remAfter} more`, colorMuted, c);
+    if (visibleLen(`${candidate}${sep}${moreAfter}`) <= width) {
       current = candidate;
       renderedCount += 1;
       continue;
     }
-    if (lines.length + 1 < maxLines) {
-      lines.push(current);
-      current = fit(chip, width);
-      currentHasChip = true;
-      renderedCount += 1;
-      continue;
-    }
-    const remaining = chips.length - renderedCount;
-    if (remaining > 0) {
-      const more = colorize(`+${remaining} more`, colorMuted, c);
-      if (visibleLen(`${current}${sep}${more}`) <= width) {
-        current = `${current}${sep}${more}`;
-      }
-    }
+    appendMoreIndicator();
     break;
   }
   if (currentHasChip) {

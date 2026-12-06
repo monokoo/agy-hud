@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { strip } from "../src/ansi";
+import { strip, visibleLen } from "../src/ansi";
 import { defaultConfig, parseConfig } from "../src/config";
 import { Payload, render } from "../src/statusline";
 
@@ -765,4 +765,145 @@ test("compact agent line extracts swarm worker names, prioritizes model+effort, 
   assert.ok(agentBlock[0].includes("prep-fixer · 4 Neon XHigh"), narrow);
   assert.ok(agentBlock[1].includes("surface-fixer · 4 Hydrogen High"), narrow);
   assert.ok(agentBlock[1].includes("+1 more"), narrow);
+});
+
+test("compact agent line covers model formats, live switch precedence, prefix cleanup, duplicate names, statuses, and guaranteed +N more", () => {
+  const plainCfg = { ...defaultConfig(), color: false, showAgents: true };
+  const colorCfg = { ...defaultConfig(), color: true, showAgents: true };
+
+  // 1. Model formatting edge cases (Extra High, kebab versions, lowercase xhigh, placeholder IDs)
+  //    and parent kebab-case model.id comparison (no false magenta).
+  const modelVariants = render(
+    basePayload({
+      agent_state: "working",
+      model: { id: "gemini-4-neon-xhigh" },
+      terminal_width: 220,
+      subagents: [
+        { name: "worker: Swarm Worker (a)", role: "t", model: "Gemini 4 Neon (XHigh)", status: "running" },
+        { name: "worker: Swarm Worker (b)", role: "t", model: "Claude Sonnet 4.6 (Extra High)", status: "running" },
+        { name: "worker: Swarm Worker (c)", role: "t", model: "claude-opus-4-6-xhigh", status: "running" },
+        { name: "worker: Swarm Worker (d)", role: "t", model: "GPT-5.4 (xhigh)", status: "running" },
+        { name: "worker: Swarm Worker (e)", role: "t", model: "MODEL_PLACEHOLDER_M532", status: "running" }
+      ]
+    }),
+    { config: colorCfg }
+  );
+  const plainVariants = strip(modelVariants);
+  assert.ok(plainVariants.includes("a · 4 Neon XHigh"), plainVariants);
+  assert.ok(plainVariants.includes("b · Sonnet 4.6 XHigh"), plainVariants);
+  assert.ok(plainVariants.includes("c · Opus 4.6 XHigh"), plainVariants);
+  assert.ok(plainVariants.includes("d · GPT-5.4 XHigh"), plainVariants);
+  assert.ok(plainVariants.includes("e · M532"), plainVariants);
+  // Same model as parent kebab-case id renders blue (34), not magenta (35).
+  assert.ok(modelVariants.includes("\x1b[34m4 Neon XHigh\x1b[0m"), modelVariants);
+  assert.ok(modelVariants.includes("\x1b[35mSonnet 4.6 XHigh\x1b[0m"), modelVariants);
+
+  // 2. Live payload model wins over stale transcript model after swarm model switch, and concrete
+  //    payload beats transcript alias, while same-base transcript effort still enriches bare payload.
+  const precedence = strip(render(
+    basePayload({
+      agent_state: "working",
+      model: { display_name: "Gemini 4 Neon", effort: "xhigh" },
+      terminal_width: 200,
+      subagents: [
+        { name: "worker: Swarm Worker (switched)", role: "t", model: "Gemini 4 Hydrogen (High)", status: "running" },
+        { name: "research", role: "Scanner", model: "Gemini 3.1 Flash Lite", status: "running" },
+        { name: "research", role: "Enriched", model: "Gemini 4 Carbon", status: "running" }
+      ]
+    }),
+    {
+      config: plainCfg,
+      activity: {
+        runningTools: [],
+        completedTools: [],
+        skills: [],
+        mcps: [],
+        steps: null,
+        subagents: [
+          { role: "switched", typeName: "swarm", title: "switched", status: "running", model: "Gemini 4 Neon (XHigh)", inCurrentTurn: true },
+          { role: "Scanner", typeName: "research", title: "Scanner", status: "running", model: "flash_lite", inCurrentTurn: true },
+          { role: "Enriched", typeName: "research", title: "Enriched", status: "running", model: "gemini-4-carbon-medium", inCurrentTurn: true }
+        ]
+      }
+    }
+  ));
+  assert.ok(precedence.includes("switched · 4 Hydrogen High"), precedence);
+  assert.ok(precedence.includes("Scanner · 3.1 Flash Lite"), precedence);
+  assert.ok(precedence.includes("Enriched · 4 Carbon Med"), precedence);
+
+  // 3. Prefixed non-swarm names, nested parens, unmatched failed/working/error statuses, and generic headings.
+  const namesAndStatuses = strip(render(
+    basePayload({
+      agent_state: "working",
+      terminal_width: 220,
+      subagents: [
+        { name: "research: Codebase Researcher", role: "Inspect all routing handlers in src/router.ts and list edge cases.", model: "Gemini 4 Neon (High)", status: "working" },
+        { name: "self: Test Runner", role: "Run the unit test suite across packages.", model: "Gemini 3.8 Flash (Low)", status: "running" },
+        { name: "worker: Swarm Worker (fixer (v2))", role: "Fix issue", model: "Gemini 4 Hydrogen (XHigh)", status: "failed" },
+        { name: "self", role: "## Goal\nInvestigate `cache.ts` race condition", model: "Gemini 4 Neon (XHigh)", status: "error" }
+      ]
+    }),
+    { config: plainCfg }
+  ));
+  assert.ok(namesAndStatuses.includes("Agents (4):"), namesAndStatuses);
+  assert.ok(namesAndStatuses.includes("◐ Codebase Researcher · 4 Neon High"), namesAndStatuses);
+  assert.ok(namesAndStatuses.includes("◐ Test Runner · 3.8 Flash Low"), namesAndStatuses);
+  assert.ok(namesAndStatuses.includes("✗ fixer (v2) · 4 Hydrogen XHigh"), namesAndStatuses);
+  assert.ok(namesAndStatuses.includes("✗ Investigate cache.ts ra… · 4 Neon XHigh"), namesAndStatuses);
+
+  // 4. Duplicate parallel custom TypeName workers differentiate via cleaned prompt instead of colliding.
+  const dupBatch = strip(render(
+    basePayload({
+      agent_state: "working",
+      terminal_width: 200,
+      subagents: [
+        { name: "batch-judge", role: "Score batch 01 entries from input archive.", model: "Gemini 4 Neon (High)", status: "running" },
+        { name: "batch-judge", role: "Score batch 02 entries from input archive.", model: "Gemini 4 Neon (High)", status: "running" }
+      ]
+    }),
+    { config: plainCfg }
+  ));
+  assert.ok(dupBatch.includes("Score batch 01"), dupBatch);
+  assert.ok(dupBatch.includes("Score batch 02"), dupBatch);
+
+  // 5. Ultra-narrow width still preserves model+effort rather than dropping it.
+  const ultraNarrow = strip(render(
+    basePayload({
+      agent_state: "working",
+      terminal_width: 32,
+      subagents: [
+        { name: "worker: Swarm Worker (prep-fixer)", role: "t", model: "Gemini 4 Hydrogen (High)", status: "running" }
+      ]
+    }),
+    { config: plainCfg }
+  ));
+  const ultraLine = ultraNarrow.split("\n").find(l => l.startsWith("Agents (1):")) ?? "";
+  assert.ok(ultraLine.includes("4 Hydrogen High"), ultraLine);
+  assert.ok(visibleLen(ultraLine) <= 32, ultraLine);
+
+  // 6. Tight widths with 6 agents always keep "+N more" visible and consistent with total count.
+  const sixWorkers = [1, 2, 3, 4, 5, 6].map(n => ({
+    name: `worker: Swarm Worker (worker-${n})`,
+    role: "t",
+    model: n % 2 === 0 ? "Gemini 4 Hydrogen (High)" : "Gemini 4 Neon (XHigh)",
+    status: "running"
+  }));
+  for (const w of [36, 45, 58, 72, 90]) {
+    const out = strip(render(
+      basePayload({ agent_state: "working", terminal_width: w, subagents: sixWorkers }),
+      { config: plainCfg }
+    ));
+    const lines = out.split("\n");
+    const idx = lines.findIndex(l => l.startsWith("Agents (6):"));
+    assert.ok(idx >= 0, `width=${w}\n${out}`);
+    const block = lines.slice(idx);
+    assert.ok(block.length <= 2, `width=${w}\n${block.join("\n")}`);
+    for (const l of block) {
+      assert.ok(visibleLen(l) <= w, `width=${w} exceeded (${visibleLen(l)}): ${l}`);
+    }
+    const chipCount = (block.join("\n").match(/◐ /g) ?? []).length;
+    const moreMatch = block[block.length - 1].match(/\+(\d+) more$/);
+    assert.ok(moreMatch, `width=${w} missing +N more:\n${block.join("\n")}`);
+    assert.equal(chipCount + Number(moreMatch[1]), 6, `width=${w} count mismatch:\n${block.join("\n")}`);
+  }
 });
