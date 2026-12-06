@@ -97,6 +97,11 @@ const genericSubagentRoles = new Set([
   "helper"
 ]);
 
+export function isGenericSubagentRole(role: string): boolean {
+  const clean = role.trim().toLowerCase();
+  return clean === "" || genericSubagentRoles.has(clean);
+}
+
 export function extractConcisePromptTitle(prompt: string): string {
   const lines = prompt
     .split(/\r?\n/)
@@ -106,10 +111,12 @@ export function extractConcisePromptTitle(prompt: string): string {
   const heading = lines.find(l => /^#{1,4}\s+\S/.test(l));
   const raw = heading ? heading.replace(/^#{1,4}\s+/, "") : lines[0];
   let cleaned = shortenPathsInText(raw.replace(/https?:\/\/(?:www\.)?/gi, ""));
+  // Strip inline markdown emphasis and code ticks so fallback labels stay readable in the HUD.
+  cleaned = cleaned.replace(/\*\*([^*]+)\*\*/g, "$1").replace(/`([^`]+)`/g, "$1");
   // Trim trailing explanation after first sentence delimiter so it reads like a title, not a command script.
   cleaned = cleaned.split(/(?:[。；]|(?:\.\s+|;\s+))/)[0] ?? cleaned;
   cleaned = cleaned
-    .replace(/^(?:please\s+|帮我|请你?|麻烦)/i, "")
+    .replace(/^(?:please\s+|you\s+own\s+|your\s+task\s+is\s+(?:to\s+)?|帮我|请你?|麻烦)/i, "")
     .replace(/^[-*•]\s+/, "");
   return sanitizeTitleText(cleaned);
 }

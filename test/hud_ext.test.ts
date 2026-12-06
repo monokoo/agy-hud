@@ -170,8 +170,7 @@ test("renders env, running/completed tools, skills, mcps, steps, and subagents l
   assert.ok(lines.some(l => l === "✓ Skills (2): commit, agy-customizations"), out);
   assert.ok(lines.some(l => l === "✓ MCPs (1): memory"), out);
   assert.ok(!lines.some(l => l === "⚠ Confirm │ ⚙ 1 bg"), out);
-  assert.ok(lines.some(l => l === "✓Agent:Codebase Researcher · Inspect statusline layout|3.5 Flash Lite|3s|16k"), out);
-  assert.ok(lines.some(l => l === "◐Agent:Test Runner · Execute full unit test suite|4 Neon High|14s|42k"), out);
+  assert.ok(lines.some(l => l === "Agents (2): ◐ Test Runner · 4 Neon High (14s·42k) │ ✓ Codebase Researcher · 3.5 Flash Lite (3s·16k)"), out);
   assert.ok(lines.some(l => l === "✓ 1. Build parser"), out);
   assert.ok(lines.some(l => l === "◐ 2. Wire renderer"), out);
   assert.ok(lines.some(l => l === "○ 3. Verify live"), out);
@@ -257,7 +256,7 @@ test("flow_header packs header, context, usage, cache/speed, and env into one li
   assert.ok(narrow.includes("Cache hit 97.3%") && narrow.includes("92 tok/s") && narrow.includes("1 AGENTS.md"), narrow);
 });
 
-test("subagent line starts with Agent: and dynamically truncates title to fit screen width while preserving model, duration, and tokens", () => {
+test("compact agent line clips long labels to fit screen width while preserving model, duration, and tokens", () => {
   const config = {
     ...defaultConfig(),
     color: false,
@@ -273,7 +272,7 @@ test("subagent line starts with Agent: and dynamically truncates title to fit sc
       steps: null,
       subagents: [
         {
-          role: "代码分析助手",
+          role: "research",
           title: "代码分析助手 · 全面排查子代理状态栏宽度截断与中文字符对齐问题",
           status: "running",
           model: "gemini-3.5-flash-lite",
@@ -284,9 +283,9 @@ test("subagent line starts with Agent: and dynamically truncates title to fit sc
     },
     now: new Date("2026-12-04T18:11:12Z")
   }));
-  const agentLine = out.split("\n").find(l => l.startsWith("◐Agent:"));
+  const agentLine = out.split("\n").find(l => l.startsWith("Agents (1): "));
   assert.ok(agentLine, out);
-  assert.ok(agentLine.includes("…|3.5 Flash Lite|12s|16k"), agentLine);
+  assert.ok(agentLine.includes("… · 3.5 Flash Lite (12s·16k)"), agentLine);
   assert.ok(agentLine.length <= 66, agentLine);
 });
 
@@ -358,8 +357,7 @@ test("hides completed subagents when idle or from earlier turns, while keeping r
     }
   ));
   assert.ok(!activeTurn.includes("Package Version Reader"), activeTurn);
-  assert.ok(activeTurn.includes("✓Agent:Code Analyzer: Inspect statusline.ts|3.5 Flash Lite|4s|9k"), activeTurn);
-  assert.ok(activeTurn.includes("◐Agent:Test Runner: Run full regression suite|4 Neon High|10s|12k"), activeTurn);
+  assert.ok(activeTurn.includes("Agents (2): ◐ Test Runner · 4 Neon High (10s·12k) │ ✓ Code Analyzer · 3.5 Flash Lite (4s·9k)"), activeTurn);
 
   // Idle state: hides all completed subagents, keeps only still-running ones.
   const idleWithRunning = strip(render(
@@ -385,7 +383,7 @@ test("hides completed subagents when idle or from earlier turns, while keeping r
     }
   ));
   assert.ok(!idleWithRunning.includes("Code Analyzer"), idleWithRunning);
-  assert.ok(idleWithRunning.includes("◐Agent:Test Runner"), idleWithRunning);
+  assert.ok(idleWithRunning.includes("Agents (1): ◐ Test Runner · 4 Neon High (10s·12k)"), idleWithRunning);
 
   // Idle state with only completed subagents: zero Agent lines rendered.
   const idleAllDone = strip(render(
@@ -406,7 +404,7 @@ test("hides completed subagents when idle or from earlier turns, while keeping r
       }
     }
   ));
-  assert.ok(!idleAllDone.includes("Agent:"), idleAllDone);
+  assert.ok(!idleAllDone.includes("Agents ("), idleAllDone);
 });
 
 test("mergeSubagents matches most recent same-role subagent, never crosses distinct roles by typeName, and trusts empty payload.subagents", () => {
@@ -463,9 +461,8 @@ test("mergeSubagents matches most recent same-role subagent, never crosses disti
       now: new Date("2026-12-04T18:12:08Z")
     }
   ));
-  assert.ok(out.includes("◐Agent:Researcher: Current task|4 Neon High|8s|12k"), out);
+  assert.ok(out.includes("Agents (2): ◐ Researcher · 4 Neon High (8s·12k) │ ◐ Brand New Role · 4 Neon High"), out);
   assert.ok(!out.includes("Old task from 2 hours ago"), out);
-  assert.ok(out.includes("◐Agent:Brand New Role|4 Neon High"), out);
 
   // Explicit empty payload.subagents suppresses stale transcript-only running entries.
   const emptyLive = strip(render(
@@ -486,7 +483,7 @@ test("mergeSubagents matches most recent same-role subagent, never crosses disti
       }
     }
   ));
-  assert.ok(!emptyLive.includes("Agent:"), emptyLive);
+  assert.ok(!emptyLive.includes("Agents ("), emptyLive);
 });
 
 test("usage_style compact renders 5h and 7d without progress bars while preserving reset times and claude-hud quota colors", () => {
@@ -647,17 +644,125 @@ test("mergeSubagents hides unmatched historical completed agents, matches CLI pr
       }
     ))
       .split("\n")
-      .filter(l => l.includes("Agent:"));
+      .filter(l => l.startsWith("Agents ("));
 
   const linesA = renderWith(permA);
   const linesB = renderWith(permB);
 
   // Order must be identical across random Go-map permutations.
   assert.deepEqual(linesA, linesB);
-  // Only the 3 live running agents appear; all 4 historical completed agents are hidden.
+  // Only the 3 live running agents appear on one compact line; all 4 historical completed agents are hidden.
   assert.deepEqual(linesA, [
-    "◐Agent:Code Auditor|4 Neon High|15s|12k",
-    "◐Agent:Researcher|3.5 Flash Lite|10s|8k",
-    "◐Agent:Check Cache Layer|4 Neon High"
+    "Agents (3): ◐ Code Auditor · 4 Neon High (15s·12k) │ ◐ Researcher · 3.5 Flash Lite (10s·8k) │ ◐ Check Cache Layer · 4 Neon High"
   ]);
+});
+
+test("compact agent line extracts swarm worker names, prioritizes model+effort, highlights heterogeneous models, and wraps cleanly", () => {
+  const baseCfg = {
+    ...defaultConfig(),
+    color: false,
+    showAgents: true
+  };
+  const swarmSubagents = [
+    {
+      name: "worker: Swarm Worker (prep-fixer)",
+      role: "You own **Task A**: fix `parser.ts` edge cases and add tests.",
+      model: "Gemini 4 Neon (XHigh)",
+      status: "running"
+    },
+    {
+      name: "worker: Swarm Worker (surface-fixer)",
+      role: "You own **Task B**: update `renderer.ts` layout.",
+      model: "Gemini 4 Hydrogen (High)",
+      status: "running"
+    },
+    {
+      name: "worker: Swarm Worker (window-fixer)",
+      role: "You own **Task C**: tighten `window.ts` checks.",
+      model: "Gemini 4 Neon (XHigh)",
+      status: "running"
+    }
+  ];
+
+  const wide = strip(render(
+    basePayload({
+      agent_state: "idle",
+      model: { display_name: "Gemini 4 Neon", effort: "xhigh" },
+      terminal_width: 160,
+      subagents: swarmSubagents
+    }),
+    { config: baseCfg }
+  ));
+  const wideAgentLines = wide.split("\n").filter(l => l.startsWith("Agents ("));
+  assert.deepEqual(wideAgentLines, [
+    "Agents (3): ◐ prep-fixer · 4 Neon XHigh │ ◐ surface-fixer · 4 Hydrogen High │ ◐ window-fixer · 4 Neon XHigh"
+  ]);
+  assert.ok(!wide.includes("You own"), wide);
+  assert.ok(!wide.includes("**Task"), wide);
+
+  // Heterogeneous subagent model (4 Hydrogen High vs parent 4 Neon XHigh) gets magenta highlight (35).
+  const colored = render(
+    basePayload({
+      agent_state: "idle",
+      model: { display_name: "Gemini 4 Neon", effort: "xhigh" },
+      terminal_width: 160,
+      subagents: swarmSubagents
+    }),
+    { config: { ...baseCfg, color: true } }
+  );
+  assert.ok(colored.includes("\x1b[35m4 Hydrogen High\x1b[0m"), colored);
+  assert.ok(colored.includes("\x1b[34m4 Neon XHigh\x1b[0m"), colored);
+
+  // When payload model carries effort and transcript only has bare model id, preserve effort.
+  const effortOut = strip(render(
+    basePayload({
+      agent_state: "tool_use",
+      terminal_width: 140,
+      subagents: [
+        { name: "worker: Swarm Worker (prep-fixer)", role: "prep prompt", model: "Gemini 4 Neon (Medium)", status: "running" }
+      ]
+    }),
+    {
+      config: baseCfg,
+      activity: {
+        runningTools: [],
+        completedTools: [],
+        skills: [],
+        mcps: [],
+        steps: null,
+        subagents: [
+          {
+            role: "prep-fixer",
+            typeName: "swarm",
+            title: "prep-fixer",
+            status: "running",
+            model: "gemini-4-neon",
+            startedAtMs: Date.parse("2026-12-06T07:00:00Z"),
+            inCurrentTurn: true
+          }
+        ]
+      },
+      now: new Date("2026-12-06T07:05:00Z")
+    }
+  ));
+  assert.ok(effortOut.includes("Agents (1): ◐ prep-fixer · 4 Neon Med (5m)"), effortOut);
+
+  // Narrow terminal wraps to at most 2 lines and shows +N more when overflowed.
+  const narrow = strip(render(
+    basePayload({
+      agent_state: "idle",
+      model: { display_name: "Gemini 4 Neon", effort: "xhigh" },
+      terminal_width: 58,
+      subagents: swarmSubagents
+    }),
+    { config: baseCfg }
+  ));
+  const narrowLines = narrow.split("\n");
+  const agentsIdx = narrowLines.findIndex(l => l.startsWith("Agents (3): "));
+  assert.ok(agentsIdx >= 0, narrow);
+  const agentBlock = narrowLines.slice(agentsIdx);
+  assert.equal(agentBlock.length, 2, narrow);
+  assert.ok(agentBlock[0].includes("prep-fixer · 4 Neon XHigh"), narrow);
+  assert.ok(agentBlock[1].includes("surface-fixer · 4 Hydrogen High"), narrow);
+  assert.ok(agentBlock[1].includes("+1 more"), narrow);
 });

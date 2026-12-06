@@ -3,7 +3,7 @@ import { truncateColumns, visibleLen } from "./ansi";
 import { Cache, CachedQuotaBucket, formatQuotaAmount, isUnsetResetTime, matchModel, usagePercent as quotaUsagePercent, validQuotaAmount } from "./quota";
 import { sanitizeTitleText } from "./summary";
 import type { TokenMetrics } from "./tokenMetrics";
-import { extractConcisePromptTitle, type ActivitySnapshot, type SubagentActivity, type SubagentStatus } from "./activity";
+import { extractConcisePromptTitle, isGenericSubagentRole, type ActivitySnapshot, type SubagentActivity, type SubagentStatus } from "./activity";
 import type { WorkspaceEnv } from "./workspaceEnv";
 import path from "node:path";
 
@@ -683,6 +683,45 @@ function sortSubagents(items: OrderedSubagent[]): SubagentActivity[] {
     .map(item => item.sub);
 }
 
+function extractSwarmWorkerName(rawName: string): string {
+  const clean = sanitizeTitleText(rawName);
+  if (!clean) return "";
+  const swarmMatch = clean.match(/(?:^|:\s*)swarm\s+worker\s*\(([^()]+)\)\s*$/i);
+  if (swarmMatch && swarmMatch[1]) {
+    return sanitizeTitleText(swarmMatch[1]);
+  }
+  const workerPrefix = clean.match(/^worker\s*:\s*(.+)$/i);
+  if (workerPrefix && workerPrefix[1]) {
+    const rest = sanitizeTitleText(workerPrefix[1]);
+    if (rest && !isGenericSubagentRole(rest)) return rest;
+  }
+  return "";
+}
+
+function modelHasEffort(raw: string): boolean {
+  return /(?:^|[\s(_-])(minimal|low|med|medium|high|xhigh|max|thinking)(?:$|[\s)_-])/i.test(raw);
+}
+
+function chooseSubagentModel(transcriptModel: string | undefined, payloadModel: string | undefined): string | undefined {
+  const t = transcriptModel?.trim() || "";
+  const p = payloadModel?.trim() || "";
+  const tValid = t !== "" && t.toLowerCase() !== "inherit";
+  const pValid = p !== "" && p.toLowerCase() !== "inherit";
+  if (tValid && pValid) {
+    // Prefer whichever source includes an explicit effort level (CLI payload often carries effort
+    // when a subagent transcript only records the base model id).
+    if (modelHasEffort(p) && !modelHasEffort(t)) return p;
+    return t;
+  }
+  if (tValid) return t;
+  if (pValid) return p;
+  return undefined;
+}
+
+function looksLikeRawPrompt(raw: string): boolean {
+  return raw.length > 36 || /[\r\n`*]/.test(raw) || /(?:\.\s+|;\s+|[。；])/.test(raw);
+}
+
 function mergeSubagents(payload: Payload, activity: ActivitySnapshot | null, config: Config): SubagentActivity[] {
   const fromTranscript = (activity?.subagents ?? []).map(s => ({ ...s }));
   // When CLI explicitly provides payload.subagents (even empty []), treat it as the authoritative
@@ -706,17 +745,18 @@ function mergeSubagents(payload: Payload, activity: ActivitySnapshot | null, con
       const rawRole = typeof p.role === "string" ? p.role : "";
       const pRole = sanitizeTitleText(rawRole);
       const pName = sanitizeTitleText(p.name || "");
+      const workerName = extractSwarmWorkerName(pName);
       const pModel = sanitizeTitleText(p.model || "");
       const payloadTitle = sanitizeTitleText(p.title || p.task || "");
       const status = normalizeSubagentStatus(p.status);
-      return { pId, rawRole, pRole, pName, pModel, payloadTitle, status };
+      return { pId, rawRole, pRole, pName, workerName, pModel, payloadTitle, status };
     })
     .filter(c => Boolean(c.pRole || c.pName || c.pId))
     .sort((a, b) =>
       subagentStatusRank(a.status) - subagentStatusRank(b.status) ||
       compareLex(a.pId, b.pId) ||
+      compareLex((a.workerName || a.pName).toLowerCase(), (b.workerName || b.pName).toLowerCase()) ||
       compareLex(a.pRole.toLowerCase(), b.pRole.toLowerCase()) ||
-      compareLex(a.pName.toLowerCase(), b.pName.toLowerCase()) ||
       compareLex(a.pModel, b.pModel)
     );
 
@@ -743,17 +783,22 @@ function mergeSubagents(payload: Payload, activity: ActivitySnapshot | null, con
     if (c.pId) {
       matchIdx = findNewestUnused(c.status, s => s.id === c.pId);
     }
-    // Pass 2: exact role match, preferring same status and most recent entry.
+    // Pass 2: exact swarm worker name match (e.g. "worker: Swarm Worker (prep-fixer)" -> "prep-fixer").
+    if (matchIdx < 0 && c.workerName) {
+      const targetWorker = c.workerName.toLowerCase();
+      matchIdx = findNewestUnused(c.status, s => s.role.toLowerCase() === targetWorker);
+    }
+    // Pass 3: exact role match, preferring same status and most recent entry.
     if (matchIdx < 0 && c.pRole) {
       const targetRole = c.pRole.toLowerCase();
       matchIdx = findNewestUnused(c.status, s => s.role.toLowerCase() === targetRole);
     }
-    // Pass 3: exact prompt match (Antigravity CLI populates payload.subagents[].role with subagent Prompt).
+    // Pass 4: exact prompt match (Antigravity CLI populates payload.subagents[].role with subagent Prompt).
     if (matchIdx < 0 && c.pRole) {
       const targetPrompt = c.pRole.toLowerCase();
       matchIdx = findNewestUnused(c.status, s => s.prompt !== undefined && s.prompt.toLowerCase() === targetPrompt);
     }
-    // Pass 4: exact name match against role only when role is absent (never match loosely by generic
+    // Pass 5: exact name match against role only when role is absent (never match loosely by generic
     // typeName like "research" when a distinct role is present).
     if (matchIdx < 0 && !c.pRole && c.pName) {
       const targetName = c.pName.toLowerCase();
@@ -766,15 +811,17 @@ function mergeSubagents(payload: Payload, activity: ActivitySnapshot | null, con
       merged.push({
         sub: {
           ...matched,
-          title: c.payloadTitle || matched.title,
-          model: matched.model || c.pModel || undefined,
+          role: c.workerName || matched.role,
+          title: c.payloadTitle || c.workerName || matched.title,
+          model: chooseSubagentModel(matched.model, c.pModel),
           status: c.status
         },
         transcriptOrder: matchIdx
       });
     } else {
       const cleanedRole = c.rawRole ? extractConcisePromptTitle(c.rawRole) || c.pRole : "";
-      const fallbackLabel = cleanedRole || c.pName;
+      const preferName = Boolean(c.workerName) || (Boolean(c.pName) && !isGenericSubagentRole(c.pName) && (!c.rawRole || looksLikeRawPrompt(c.rawRole)));
+      const fallbackLabel = c.workerName || (preferName ? c.pName : cleanedRole || c.pName);
       const titleText = c.payloadTitle
         ? (fallbackLabel && !c.payloadTitle.toLowerCase().startsWith(fallbackLabel.toLowerCase())
           ? `${fallbackLabel}: ${c.payloadTitle}`
@@ -785,7 +832,7 @@ function mergeSubagents(payload: Payload, activity: ActivitySnapshot | null, con
           id: c.pId || undefined,
           role: fallbackLabel || "subagent",
           title: titleText,
-          model: c.pModel || undefined,
+          model: chooseSubagentModel(undefined, c.pModel),
           status: c.status,
           // Unmatched completed entries come from session-lifetime CLI subagent maps (often scrolled
           // past the transcript tail or from earlier turns); do not treat them as current-turn items.
@@ -799,11 +846,20 @@ function mergeSubagents(payload: Payload, activity: ActivitySnapshot | null, con
   return sortSubagents(visible);
 }
 
-function renderSubagentLine(
+function subagentChipLabel(sub: SubagentActivity): string {
+  const role = sanitizeTitleText(sub.role);
+  if (role && !isGenericSubagentRole(role) && !looksLikeRawPrompt(role)) {
+    return role;
+  }
+  return sanitizeTitleText(sub.title) || role || "subagent";
+}
+
+function renderSubagentChip(
   sub: SubagentActivity,
   payload: Payload,
+  parentModel: string,
   config: Config,
-  width: number,
+  maxChipWidth: number,
   nowMs: number
 ): string {
   const c = config.color;
@@ -812,36 +868,38 @@ function renderSubagentLine(
     : sub.status === "failed"
       ? colorize("✗", colorRed, c)
       : colorize("✓", colorGreen, c);
-  const titleColor = sub.status === "running"
+  const labelColor = sub.status === "running"
     ? colorCyan
     : sub.status === "failed"
       ? colorRed
       : colorMuted;
-  const prefix = `${marker}${colorize("Agent:", colorMuted, c)}`;
-  const sep = colorize("|", colorMuted, c);
 
   const modelLabel = formatSubagentModel(sub.model, payload);
+  const modelDiffers = Boolean(modelLabel && parentModel && modelLabel !== parentModel);
+  const modelColor = modelDiffers ? colorMagenta : colorBlue;
+
   const durLabel = formatSubagentDuration(sub.startedAtMs, sub.endedAtMs, sub.status, nowMs);
   const tokLabel = typeof sub.totalTokens === "number" && Number.isFinite(sub.totalTokens) && sub.totalTokens > 0
     ? formatTokens(sub.totalTokens)
     : "";
+  const statParts = [durLabel, tokLabel].filter(Boolean);
+  const statsSuffix = statParts.length > 0 ? colorize(` (${statParts.join("·")})`, colorMuted, c) : "";
+  const modelSuffix = modelLabel
+    ? `${colorize(" · ", colorMuted, c)}${colorize(modelLabel, modelColor, c)}`
+    : "";
 
-  const metaParts: string[] = [];
-  if (modelLabel) metaParts.push(colorize(modelLabel, colorBlue, c));
-  if (durLabel) metaParts.push(colorize(durLabel, colorMuted, c));
-  if (tokLabel) metaParts.push(colorize(tokLabel, colorMuted, c));
+  const label = subagentChipLabel(sub);
+  const lead = `${marker} `;
+  const preferredLabelCap = 24;
 
-  const minTitleCols = 8;
-  while (metaParts.length > 0) {
-    const suffix = `${sep}${metaParts.join(sep)}`;
-    const avail = width - visibleLen(prefix) - visibleLen(suffix);
-    if (avail >= minTitleCols) {
-      return `${prefix}${colorize(clipText(sub.title, avail), titleColor, c)}${suffix}`;
+  // Always preserve model+effort first; drop optional stats before clipping label too harshly.
+  for (const suffix of [modelSuffix + statsSuffix, modelSuffix, ""]) {
+    const avail = Math.min(preferredLabelCap, maxChipWidth - visibleLen(lead) - visibleLen(suffix));
+    if (avail >= 6) {
+      return `${lead}${colorize(clipText(label, avail), labelColor, c)}${suffix}`;
     }
-    metaParts.pop();
   }
-  const avail = Math.max(4, width - visibleLen(prefix));
-  return fit(`${prefix}${colorize(clipText(sub.title, avail), titleColor, c)}`, width);
+  return fit(`${lead}${colorize(label, labelColor, c)}${modelSuffix}`, maxChipWidth);
 }
 
 function renderAgentsLines(
@@ -852,11 +910,58 @@ function renderAgentsLines(
   now: Date
 ): string[] {
   if (!config.showAgents) return [];
-  const lines: string[] = [];
   const subagents = mergeSubagents(payload, activity, config);
+  if (subagents.length === 0) return [];
+
+  const c = config.color;
   const nowMs = now.getTime();
-  for (const sub of subagents) {
-    lines.push(renderSubagentLine(sub, payload, config, width, nowMs));
+  const parentModel = formatSubagentModel(undefined, payload);
+  const prefix = colorize(`Agents (${subagents.length}): `, colorMuted, c);
+  const sep = colorize(" │ ", colorMuted, c);
+  const firstLineChipCap = Math.max(12, width - visibleLen(prefix));
+  const chips = subagents.map((sub, idx) =>
+    renderSubagentChip(sub, payload, parentModel, config, idx === 0 ? firstLineChipCap : width, nowMs)
+  );
+
+  const maxLines = 2;
+  const lines: string[] = [];
+  let current = prefix;
+  let currentHasChip = false;
+  let renderedCount = 0;
+
+  for (let i = 0; i < chips.length; i += 1) {
+    const chip = chips[i];
+    if (!currentHasChip) {
+      current = fit(`${current}${chip}`, width);
+      currentHasChip = true;
+      renderedCount += 1;
+      continue;
+    }
+    const candidate = `${current}${sep}${chip}`;
+    if (visibleLen(candidate) <= width) {
+      current = candidate;
+      renderedCount += 1;
+      continue;
+    }
+    if (lines.length + 1 < maxLines) {
+      lines.push(current);
+      current = fit(chip, width);
+      currentHasChip = true;
+      renderedCount += 1;
+      continue;
+    }
+    const remaining = chips.length - renderedCount;
+    if (remaining > 0) {
+      const more = colorize(`+${remaining} more`, colorMuted, c);
+      if (visibleLen(`${current}${sep}${more}`) <= width) {
+        current = `${current}${sep}${more}`;
+      }
+    }
+    break;
+  }
+
+  if (currentHasChip) {
+    lines.push(current);
   }
   return lines;
 }
