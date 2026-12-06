@@ -72,6 +72,7 @@ interface RawToolCall {
 const defaultMaxBytes = 2 * 1024 * 1024;
 const subagentMaxBytes = 256 * 1024;
 const maxEnrichedSubagents = 16;
+const maxEnrichedSubagentFiles = 6;
 
 function parseIsoMs(raw: unknown): number | undefined {
   if (typeof raw !== "string" || raw.trim() === "") return undefined;
@@ -245,7 +246,15 @@ const friendlyToolNames = new Map<string, string>([
   ["manage_task", "Task"],
   ["ask_question", "Ask"],
   ["run_workflow", "Workflow"],
-  ["schedule", "Schedule"]
+  ["schedule", "Schedule"],
+  ["swarm", "Swarm"],
+  ["read_board", "Board"],
+  ["post_message", "Post"],
+  ["swarm_wait", "SwarmWait"],
+  ["send_message", "Msg"],
+  ["call_mcp_tool", "MCP"],
+  ["list_resources", "MCP:resources"],
+  ["read_resource", "MCP:resource"]
 ]);
 
 const skillPathRegex = /(?:^|[/\\])skills[/\\]([^/\\]+)[/\\]SKILL\.md$/i;
@@ -277,27 +286,36 @@ function stringArg(args: Record<string, unknown> | undefined, keys: string[]): s
   return "";
 }
 
-export function extractMcpServer(rawName: string, knownServers: readonly string[] = []): string | null {
-  const doubleUnderscore = rawName.match(/^mcp__([^_]+)__.+$/);
+export function extractMcpServer(
+  rawName: string,
+  knownServers: readonly string[] = [],
+  args?: Record<string, unknown>
+): string | null {
+  const clean = rawName.replace(/^default_api:/, "");
+  if (clean === "call_mcp_tool" || clean === "list_resources" || clean === "read_resource") {
+    const server = sanitizeTitleText(stringArg(args, ["ServerName", "server_name", "serverName"]));
+    return server || null;
+  }
+  const doubleUnderscore = clean.match(/^mcp__([^_]+)__.+$/);
   if (doubleUnderscore && doubleUnderscore[1]) {
     return doubleUnderscore[1];
   }
-  const singleUnderscore = rawName.match(/^mcp_([^_]+)_.+$/);
+  const singleUnderscore = clean.match(/^mcp_([^_]+)_.+$/);
   if (singleUnderscore && singleUnderscore[1]) {
     return singleUnderscore[1];
   }
-  const colonSplit = rawName.match(/^([A-Za-z0-9][A-Za-z0-9._-]{0,63}):[A-Za-z0-9._-]+$/);
+  const colonSplit = clean.match(/^([A-Za-z0-9][A-Za-z0-9._-]{0,63}):[A-Za-z0-9._-]+$/);
   if (colonSplit && colonSplit[1] && colonSplit[1] !== "default_api") {
     return colonSplit[1];
   }
   for (const server of knownServers) {
     const normalized = server.replace(/[^A-Za-z0-9]/g, "_");
     if (
-      rawName.startsWith(`${server}_`) ||
-      rawName.startsWith(`${server}:`) ||
-      rawName.startsWith(`${server}.`) ||
-      (normalized !== "" && rawName.startsWith(`mcp_${normalized}_`)) ||
-      (normalized !== "" && rawName.startsWith(`${normalized}_`))
+      clean.startsWith(`${server}_`) ||
+      clean.startsWith(`${server}:`) ||
+      clean.startsWith(`${server}.`) ||
+      (normalized !== "" && clean.startsWith(`mcp_${normalized}_`)) ||
+      (normalized !== "" && clean.startsWith(`${normalized}_`))
     ) {
       return server;
     }
@@ -305,11 +323,44 @@ export function extractMcpServer(rawName: string, knownServers: readonly string[
   return null;
 }
 
-export function displayToolName(rawName: string, knownServers: readonly string[] = []): string {
+function compactMcpToolLabel(server: string, tool: string): string {
+  const cleanServer = sanitizeTitleText(server);
+  const cleanTool = sanitizeTitleText(tool);
+  if (!cleanServer) return cleanTool || "MCP";
+  if (!cleanTool) return cleanServer;
+  const lowTool = cleanTool.toLowerCase();
+  const normServer = cleanServer.toLowerCase().replace(/[^a-z0-9]+/g, "_");
+  for (const prefix of [`${cleanServer.toLowerCase()}_`, `${cleanServer.toLowerCase()}-`, `${cleanServer.toLowerCase()}:`, `${normServer}_`]) {
+    if (prefix.length > 1 && lowTool.startsWith(prefix) && cleanTool.length > prefix.length) {
+      return `${cleanServer}:${cleanTool.slice(prefix.length)}`;
+    }
+  }
+  return `${cleanServer}:${cleanTool}`;
+}
+
+export function displayToolName(
+  rawName: string,
+  knownServers: readonly string[] = [],
+  args?: Record<string, unknown>
+): string {
   const clean = rawName.replace(/^default_api:/, "");
+  if (clean === "call_mcp_tool") {
+    const server = stringArg(args, ["ServerName", "server_name", "serverName"]);
+    const tool = stringArg(args, ["ToolName", "tool_name", "toolName"]);
+    if (server || tool) return compactMcpToolLabel(server, tool);
+    return "MCP";
+  }
+  if (clean === "list_resources") {
+    const server = sanitizeTitleText(stringArg(args, ["ServerName", "server_name", "serverName"]));
+    return server ? `${server}:resources` : "MCP:resources";
+  }
+  if (clean === "read_resource") {
+    const server = sanitizeTitleText(stringArg(args, ["ServerName", "server_name", "serverName"]));
+    return server ? `${server}:resource` : "MCP:resource";
+  }
   const known = friendlyToolNames.get(clean);
   if (known) return known;
-  const mcpServer = extractMcpServer(clean, knownServers);
+  const mcpServer = extractMcpServer(clean, knownServers, args);
   if (mcpServer) {
     const prefixPatterns = [
       `mcp__${mcpServer}__`,
@@ -382,6 +433,20 @@ export function extractToolTarget(rawName: string, args: Record<string, unknown>
   }
   if (clean === "manage_task") {
     return sanitizeTitleText(stringArg(args, ["Action"]));
+  }
+  if (clean === "swarm") {
+    const action = sanitizeTitleText(stringArg(args, ["action"]));
+    const name = sanitizeTitleText(stringArg(args, ["name"]));
+    return sanitizeTitleText([action, name].filter(Boolean).join(" "));
+  }
+  if (clean === "send_message") {
+    const recipient = sanitizeTitleText(stringArg(args, ["Recipient", "recipient"]));
+    if (!recipient) return "";
+    return /^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(recipient) ? recipient.slice(0, 8) : recipient;
+  }
+  if (clean === "read_resource") {
+    const uri = sanitizeTitleText(stringArg(args, ["Uri", "uri"]));
+    return uri ? shortenPathsInText(uri) : "";
   }
   return "";
 }
@@ -468,6 +533,28 @@ interface TrackedSubagent extends SubagentActivity {
   turnIndex: number;
 }
 
+function parseGenericJsonContent(line: string): { obj: Record<string, unknown>; createdAtMs?: number } | null {
+  let entry: { content?: unknown; created_at?: unknown };
+  try {
+    entry = JSON.parse(line) as { content?: unknown; created_at?: unknown };
+  } catch {
+    return null;
+  }
+  if (typeof entry.content !== "string") return null;
+  const idx = entry.content.indexOf("{");
+  if (idx < 0) return null;
+  try {
+    const parsed = JSON.parse(entry.content.slice(idx).trim()) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    return {
+      obj: parsed as Record<string, unknown>,
+      createdAtMs: parseIsoMs(entry.created_at)
+    };
+  } catch {
+    return null;
+  }
+}
+
 export function parseTranscriptActivity(
   text: string,
   opts: { agentState?: string; knownMcpServers?: readonly string[]; toolsScope?: ToolsScope } = {}
@@ -494,7 +581,7 @@ export function parseTranscriptActivity(
   const recordCompleted = (tc: RawToolCall) => {
     const rawName = typeof tc.name === "string" ? tc.name.replace(/^default_api:/, "") : "";
     if (!rawName || rawName === "update_steps") return;
-    const label = displayToolName(rawName, knownServers);
+    const label = displayToolName(rawName, knownServers, tc.args);
     order += 1;
     const prev = counts.get(label);
     counts.set(label, { count: (prev?.count ?? 0) + 1, lastOrder: order });
@@ -510,7 +597,7 @@ export function parseTranscriptActivity(
     }
     const skill = extractSkillFromToolCall(rawName, tc.args);
     if (skill) skillSet.add(skill);
-    const mcp = extractMcpServer(rawName, knownServers);
+    const mcp = extractMcpServer(rawName, knownServers, tc.args);
     if (mcp) mcpSet.add(mcp);
     if (rawName === "invoke_subagent") {
       const role = stringArg(tc.args, ["Role", "role"]);
@@ -657,6 +744,110 @@ export function parseTranscriptActivity(
             }
           }
         }
+      } else if (
+        line.length < 32768 &&
+        line.includes("conversation_id") &&
+        (line.includes('\\"status\\":\\"added\\"') || line.includes('\\"status\\": \\"added\\"'))
+      ) {
+        const parsed = parseGenericJsonContent(line);
+        if (parsed && parsed.obj.status === "added") {
+          const entries: Array<Record<string, unknown>> = Array.isArray(parsed.obj.workers)
+            ? parsed.obj.workers.filter((w): w is Record<string, unknown> => Boolean(w && typeof w === "object"))
+            : Array.isArray(parsed.obj.members)
+              ? parsed.obj.members.filter((w): w is Record<string, unknown> => Boolean(w && typeof w === "object"))
+              : [parsed.obj];
+          for (const rec of entries) {
+            const workerName = sanitizeTitleText(typeof rec.name === "string" ? rec.name : "");
+            const convId = typeof rec.conversation_id === "string" ? rec.conversation_id.trim() : "";
+            const modelVal = sanitizeTitleText(
+              (typeof rec.model_display_name === "string" && rec.model_display_name) ||
+              (typeof rec.model === "string" ? rec.model : "")
+            );
+            if (!workerName) continue;
+            const targetKey = workerName.toLowerCase();
+            let targetSub = [...trackedSubagents].reverse().find(
+              s => s.typeName === "swarm" && s.role.toLowerCase() === targetKey && !s.id
+            );
+            if (!targetSub) {
+              targetSub = [...trackedSubagents].reverse().find(
+                s => s.typeName === "swarm" && s.role.toLowerCase() === targetKey
+              );
+            }
+            if (!targetSub) {
+              targetSub = {
+                role: workerName,
+                typeName: "swarm",
+                title: workerName,
+                status: "running",
+                startedAtMs: parsed.createdAtMs,
+                turnIndex
+              };
+              trackedSubagents.push(targetSub);
+            }
+            if (convId && /^[0-9A-Za-z_-]{1,128}$/.test(convId)) {
+              targetSub.id = convId;
+              subagentById.set(convId, targetSub);
+            }
+            if (modelVal && modelVal.toLowerCase() !== "inherit") {
+              targetSub.model = modelVal;
+            }
+            if (targetSub.startedAtMs === undefined && parsed.createdAtMs !== undefined) {
+              targetSub.startedAtMs = parsed.createdAtMs;
+            }
+          }
+        }
+      } else if (
+        line.length < 65536 &&
+        line.includes('\\"members\\"') &&
+        line.includes('\\"board\\"')
+      ) {
+        const parsed = parseGenericJsonContent(line);
+        if (parsed && Array.isArray(parsed.obj.members)) {
+          for (const item of parsed.obj.members) {
+            if (!item || typeof item !== "object") continue;
+            const rec = item as Record<string, unknown>;
+            const memberName = sanitizeTitleText(typeof rec.name === "string" ? rec.name : "");
+            if (!memberName || memberName.toLowerCase() === "coordinator") continue;
+            const stateStr = typeof rec.state === "string" ? rec.state.trim().toLowerCase() : "";
+            const mappedStatus: SubagentStatus =
+              stateStr === "working" || stateStr === "running"
+                ? "running"
+                : stateStr === "failed" || stateStr === "error"
+                  ? "failed"
+                  : "completed";
+            const modelVal = sanitizeTitleText(
+              (typeof rec.model_display_name === "string" && rec.model_display_name) ||
+              (typeof rec.model === "string" ? rec.model : "")
+            );
+            const convId = typeof rec.conversation_id === "string" ? rec.conversation_id.trim() : "";
+            const targetKey = memberName.toLowerCase();
+            let targetSub = [...trackedSubagents].reverse().find(
+              s => s.typeName === "swarm" && s.role.toLowerCase() === targetKey
+            );
+            if (!targetSub) {
+              targetSub = {
+                role: memberName,
+                typeName: "swarm",
+                title: memberName,
+                status: mappedStatus,
+                turnIndex
+              };
+              trackedSubagents.push(targetSub);
+            } else {
+              targetSub.status = mappedStatus;
+              if (mappedStatus === "completed" && targetSub.endedAtMs === undefined && parsed.createdAtMs !== undefined) {
+                targetSub.endedAtMs = parsed.createdAtMs;
+              }
+            }
+            if (modelVal && modelVal.toLowerCase() !== "inherit") {
+              targetSub.model = modelVal;
+            }
+            if (convId && !targetSub.id && /^[0-9A-Za-z_-]{1,128}$/.test(convId)) {
+              targetSub.id = convId;
+              subagentById.set(convId, targetSub);
+            }
+          }
+        }
       }
       if (completedInBatch < pendingBatch.length) {
         const slot = pendingBatch[completedInBatch];
@@ -730,7 +921,7 @@ export function parseTranscriptActivity(
       if (!rawName || rawName === "update_steps") continue;
       const target = extractToolTarget(rawName, tc.args);
       runningTools.push({
-        name: displayToolName(rawName, knownServers),
+        name: displayToolName(rawName, knownServers, tc.args),
         rawName,
         target: target || undefined
       });
@@ -775,15 +966,24 @@ export function collectActivity(conversationId: unknown, opts: CollectActivityOp
   const toolsScope: ToolsScope = opts.toolsScope ?? "turn";
   const runningNames = new Set((opts.runningSubagentNames ?? []).map(n => n.toLowerCase()));
 
-  for (const sub of snapshot.subagents) {
+  const enrichCandidates = snapshot.subagents
+    .filter(sub => {
+      if (!sub.id) return false;
+      const isRunning =
+        sub.status === "running" ||
+        runningNames.has(sub.role.toLowerCase()) ||
+        (sub.prompt !== undefined && runningNames.has(sub.prompt.toLowerCase()));
+      return isRunning || (!isIdle && !(toolsScope === "turn" && sub.inCurrentTurn === false));
+    })
+    .sort((a, b) => {
+      const aRun = a.status === "running" || runningNames.has(a.role.toLowerCase()) ? 0 : 1;
+      const bRun = b.status === "running" || runningNames.has(b.role.toLowerCase()) ? 0 : 1;
+      return aRun - bRun;
+    })
+    .slice(0, maxEnrichedSubagentFiles);
+
+  for (const sub of enrichCandidates) {
     if (!sub.id) continue;
-    const isRunning =
-      sub.status === "running" ||
-      runningNames.has(sub.role.toLowerCase()) ||
-      (sub.prompt !== undefined && runningNames.has(sub.prompt.toLowerCase()));
-    if (!isRunning && (isIdle || (toolsScope === "turn" && sub.inCurrentTurn === false))) {
-      continue;
-    }
     const subPath = resolveTranscriptPath(sub.id, opts.homedir, opts.brainDir);
     if (!subPath) continue;
     const subText = readTailText(subPath, subagentMaxBytes);

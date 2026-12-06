@@ -364,9 +364,19 @@ function renderMultiline(
   }
   lines.push(...renderToolsLines(activity, config, width));
   const skillsLine = renderNamedListLine("Skills", activity?.skills ?? [], config.showSkills, config, width);
-  if (skillsLine !== "") lines.push(skillsLine);
   const mcpsLine = renderNamedListLine("MCPs", activity?.mcps ?? [], config.showMcps, config, width);
-  if (mcpsLine !== "") lines.push(mcpsLine);
+  if (config.flowHeader && skillsLine !== "" && mcpsLine !== "") {
+    const sep = colorize(" │ ", colorMuted, config.color);
+    const combined = `${skillsLine}${sep}${mcpsLine}`;
+    if (visibleLen(combined) <= width) {
+      lines.push(combined);
+    } else {
+      lines.push(skillsLine, mcpsLine);
+    }
+  } else {
+    if (skillsLine !== "") lines.push(skillsLine);
+    if (mcpsLine !== "") lines.push(mcpsLine);
+  }
   lines.push(...renderAgentsLines(payload, activity, config, width, now));
   lines.push(...renderTodoLines(activity, config, width));
   return lines.join("\n");
@@ -521,15 +531,16 @@ function renderToolsLines(activity: ActivitySnapshot | null, config: Config, wid
   const running = activity.runningTools;
   const maxRunning = 2;
   const targetCap = Math.max(8, Math.min(28, Math.floor(width * 0.4)));
+  const maxToolNameCols = 26;
   for (const tool of running.slice(0, maxRunning)) {
     const target = tool.target ? colorize(`: ${clipText(tool.target, targetCap)}`, colorMuted, c) : "";
-    items.push(`${colorize("◐", colorYellow, c)} ${colorize(tool.name, colorCyan, c)}${target}`);
+    items.push(`${colorize("◐", colorYellow, c)} ${colorize(clipText(tool.name, maxToolNameCols), colorCyan, c)}${target}`);
   }
   if (running.length > maxRunning) {
     items.push(colorize(`+${running.length - maxRunning} running`, colorYellow, c));
   }
   for (const done of activity.completedTools.slice(0, config.toolsMaxItems)) {
-    items.push(`${colorize("✓", colorGreen, c)} ${colorize(`${done.name} ×${done.count}`, colorMuted, c)}`);
+    items.push(`${colorize("✓", colorGreen, c)} ${colorize(`${clipText(done.name, maxToolNameCols)} ×${done.count}`, colorMuted, c)}`);
   }
   if (items.length === 0) return [];
 
@@ -724,7 +735,7 @@ function sortSubagents(items: OrderedSubagent[]): SubagentActivity[] {
     .map(item => item.sub);
 }
 
-function extractSubagentDisplayName(rawName: string): string {
+export function extractSubagentDisplayName(rawName: string): string {
   const clean = sanitizeTitleText(rawName);
   if (!clean) return "";
   const swarmMatch = clean.match(/(?:^|:\s*)swarm\s+worker\s*\((.+)\)\s*$/i);

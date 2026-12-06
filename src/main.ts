@@ -8,7 +8,7 @@ import { Cache, CachedQuotaBucket, formatQuotaAmount, load as loadQuota, matchMo
 import { RefreshResult, refreshQuota } from "./quotaProbe";
 import { queryUsage, UsageOutcome } from "./usageCommand";
 import { branch as gitBranch } from "./gitinfo";
-import { Payload, render } from "./statusline";
+import { extractSubagentDisplayName, Payload, render } from "./statusline";
 import {
   clearCustomTitle,
   getCustomTitle,
@@ -121,11 +121,20 @@ export function renderStatusline(
     try {
       const runningSubagentNames = Array.isArray(payload.subagents)
         ? payload.subagents
-            .filter(s => s && s.status === "running")
-            .map(s => {
+            .filter(s => {
+              if (!s || typeof s.status !== "string") return false;
+              const st = s.status.trim().toLowerCase();
+              return st === "running" || st === "working" || st === "thinking" || st === "tool_use" || st === "in_progress";
+            })
+            .flatMap(s => {
+              const out: string[] = [];
               const role = typeof s.role === "string" ? sanitizeTitleText(s.role) : "";
-              if (role) return role;
-              return typeof s.name === "string" ? sanitizeTitleText(s.name) : "";
+              const name = typeof s.name === "string" ? sanitizeTitleText(s.name) : "";
+              const extracted = name ? extractSubagentDisplayName(name) : "";
+              if (extracted) out.push(extracted);
+              if (role) out.push(role);
+              if (name) out.push(name);
+              return out;
             })
             .filter(Boolean)
         : [];

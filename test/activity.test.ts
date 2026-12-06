@@ -335,3 +335,84 @@ test("parseTranscriptActivity expands sharded swarm add, updates swarm model, sk
   assert.equal(snap.subagents[4].title, "Investigate cache.ts race condition");
   assert.equal(snap.subagents[5].title, "Verify migration script before deploy");
 });
+
+test("parseTranscriptActivity detects lazy call_mcp_tool/resources, friendly swarm tools, and links swarm GENERIC JSON", () => {
+  const transcript = [
+    line({ step_index: 0, type: "USER_INPUT", content: "<USER_REQUEST>audit graph and run swarm</USER_REQUEST>" }),
+    line({
+      step_index: 1,
+      type: "PLANNER_RESPONSE",
+      created_at: "2026-12-06T08:00:00Z",
+      tool_calls: [
+        { name: "call_mcp_tool", args: { ServerName: '"codegraph"', ToolName: '"codegraph_impact"', Arguments: '{}' } },
+        { name: "call_mcp_tool", args: { ServerName: '"gitnexus"', ToolName: '"impact"', Arguments: '{}' } },
+        { name: "read_resource", args: { ServerName: '"docs"', Uri: '"file:///repo/spec.md"' } },
+        { name: "swarm", args: { action: '"add"', name: '"worker-a"', brief: '"Fix parser"' } },
+        { name: "read_board", args: { since: "1" } },
+        { name: "post_message", args: { text: '"@worker-a go"' } },
+        { name: "swarm_wait", args: { since: "1" } },
+        { name: "send_message", args: { Recipient: '"12345678-aaaa-bbbb-cccc-1234567890ab"', Message: '"ping"' } }
+      ]
+    }),
+    line({ step_index: 2, type: "GENERIC", content: "impact result 1" }),
+    line({ step_index: 3, type: "GENERIC", content: "impact result 2" }),
+    line({ step_index: 4, type: "GENERIC", content: "spec body" }),
+    line({
+      step_index: 5,
+      type: "GENERIC",
+      created_at: "2026-12-06T08:00:02Z",
+      content: 'Created At: 2026-12-06T16:00:02+08:00\n{"status":"added","name":"worker-a","model":"gemini-4-neon-high","model_display_name":"Gemini 4 Neon (High)","conversation_id":"swarm-conv-1"}'
+    }),
+    line({ step_index: 6, type: "GENERIC", content: '{"messages":[]}' }),
+    line({ step_index: 7, type: "GENERIC", content: '{"status":"posted"}' }),
+    line({ step_index: 8, type: "GENERIC", content: '{"messages":[]}' }),
+    line({ step_index: 9, type: "GENERIC", content: "sent" }),
+    line({
+      step_index: 10,
+      type: "PLANNER_RESPONSE",
+      created_at: "2026-12-06T08:01:00Z",
+      tool_calls: [{ name: "swarm", args: { action: '"status"' } }]
+    }),
+    line({
+      step_index: 11,
+      type: "GENERIC",
+      created_at: "2026-12-06T08:01:01Z",
+      content: 'Created At: 2026-12-06T16:01:01+08:00\n{"board":"local","members":[{"name":"coordinator","state":"working","model_display_name":"Gemini 4 Neon (XHigh)"},{"name":"worker-a","state":"working","model_display_name":"Gemini 4 Hydrogen (High)"},{"name":"worker-b","state":"waiting","model_display_name":"Gemini 3.8 Flash (Low)"}]}'
+    }),
+    line({
+      step_index: 12,
+      type: "PLANNER_RESPONSE",
+      created_at: "2026-12-06T08:02:00Z",
+      tool_calls: [
+        { name: "swarm", args: { action: '"model"', name: '"worker-a"' } },
+        { name: "send_message", args: { Recipient: '"12345678-aaaa-bbbb-cccc-1234567890ab"', Message: '"done"' } }
+      ]
+    })
+  ].join("\n");
+
+  const snap = parseTranscriptActivity(transcript, { agentState: "tool_use" });
+  assert.deepEqual(snap.mcps, ["codegraph", "gitnexus", "docs"]);
+  const toolNames = new Map(snap.completedTools.map(t => [t.name, t.count]));
+  assert.equal(toolNames.get("codegraph:impact"), 1);
+  assert.equal(toolNames.get("gitnexus:impact"), 1);
+  assert.equal(toolNames.get("docs:resource"), 1);
+  assert.equal(toolNames.get("Swarm"), 2);
+  assert.equal(toolNames.get("Board"), 1);
+  assert.equal(toolNames.get("Post"), 1);
+  assert.equal(toolNames.get("SwarmWait"), 1);
+  assert.equal(toolNames.get("Msg"), 1);
+  assert.deepEqual(snap.runningTools, [
+    { name: "Swarm", rawName: "swarm", target: "model worker-a" },
+    { name: "Msg", rawName: "send_message", target: "12345678" }
+  ]);
+
+  // worker-a linked conversation_id and updated model from swarm status; worker-b recovered; coordinator skipped.
+  assert.equal(snap.subagents.length, 2);
+  const wa = snap.subagents.find(s => s.role === "worker-a");
+  const wb = snap.subagents.find(s => s.role === "worker-b");
+  assert.equal(wa?.id, "swarm-conv-1");
+  assert.equal(wa?.model, "Gemini 4 Hydrogen (High)");
+  assert.equal(wa?.status, "running");
+  assert.equal(wb?.model, "Gemini 3.8 Flash (Low)");
+  assert.equal(wb?.status, "completed");
+});

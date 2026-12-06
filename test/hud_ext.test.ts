@@ -907,3 +907,41 @@ test("compact agent line covers model formats, live switch precedence, prefix cl
     assert.equal(chipCount + Number(moreMatch[1]), 6, `width=${w} count mismatch:\n${block.join("\n")}`);
   }
 });
+
+test("flowHeader packs Skills and MCPs onto one line when wide, wraps when narrow, and caps long MCP tool badges", () => {
+  const cfg = { ...defaultConfig(), color: false, flowHeader: true, showTools: true, showSkills: true, showMcps: true };
+  const activity = {
+    runningTools: [{ name: "customserver:very_long_mcp_tool_name_exceeding_cap", rawName: "call_mcp_tool" }],
+    completedTools: [
+      { name: "codegraph:impact", count: 4 },
+      { name: "Board", count: 9 },
+      { name: "Swarm", count: 3 }
+    ],
+    skills: ["commit", "swarm_pane"],
+    mcps: ["codegraph", "gitnexus"],
+    steps: null,
+    subagents: []
+  };
+
+  const wide = strip(render(basePayload({ terminal_width: 140 }), { config: cfg, activity }));
+  const wideLines = wide.split("\n");
+  assert.ok(
+    wideLines.some(l => l === "✓ Skills (2): commit, swarm_pane │ ✓ MCPs (2): codegraph, gitnexus"),
+    wide
+  );
+  // Long MCP tool badge is clipped to stay compact.
+  const toolsLine = wideLines.find(l => l.includes("codegraph:impact ×4")) ?? "";
+  assert.ok(toolsLine.includes("customserver:very_long_mc…"), toolsLine);
+  for (const l of wideLines) {
+    assert.ok(visibleLen(l) <= 140, `wide line exceeded: ${l}`);
+  }
+
+  // Narrow width separates Skills and MCPs cleanly without overflowing.
+  const narrow = strip(render(basePayload({ terminal_width: 52 }), { config: cfg, activity }));
+  const narrowLines = narrow.split("\n");
+  assert.ok(narrowLines.some(l => l.startsWith("✓ Skills (2): ")), narrow);
+  assert.ok(narrowLines.some(l => l.startsWith("✓ MCPs (2): ")), narrow);
+  for (const l of narrowLines) {
+    assert.ok(visibleLen(l) <= 52, `narrow line exceeded (${visibleLen(l)}): ${l}`);
+  }
+});
