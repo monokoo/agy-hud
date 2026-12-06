@@ -489,6 +489,84 @@ test("mergeSubagents matches most recent same-role subagent, never crosses disti
   assert.ok(!emptyLive.includes("Agent:"), emptyLive);
 });
 
+test("usage_style compact renders 5h and 7d without progress bars while preserving reset times and claude-hud quota colors", () => {
+  const config = {
+    ...defaultConfig(),
+    color: false,
+    showIcons: false,
+    usageStyle: "compact" as const
+  };
+  const now = new Date("2026-12-06T06:00:00Z");
+
+  // With consumed windows and reset countdowns
+  const consumed = strip(render(
+    basePayload({
+      terminal_width: 220,
+      quota: {
+        "gemini-5h": { remaining_fraction: 0.57, reset_in_seconds: 43 * 60 },
+        "gemini-weekly": { remaining_fraction: 0.18, reset_in_seconds: (3 * 24 + 3) * 3600 }
+      }
+    }),
+    { config, now }
+  ));
+  assert.ok(consumed.includes("5h: 57% (43m) │ 7d: 18% (3d 3h)"), consumed);
+  assert.ok(!consumed.includes("Usage "), consumed);
+
+  const withIcons = strip(render(
+    basePayload({
+      terminal_width: 220,
+      quota: {
+        "gemini-5h": { remaining_fraction: 0.57, reset_in_seconds: 43 * 60 },
+        "gemini-weekly": { remaining_fraction: 0.18, reset_in_seconds: (3 * 24 + 3) * 3600 }
+      }
+    }),
+    { config: { ...config, showIcons: true }, now }
+  ));
+  assert.ok(withIcons.includes("5h: 57% (↻ 43m) │ 7d: 18% (↻ 3d 3h)"), withIcons);
+
+  // Untouched 100% windows without reset countdowns
+  const untouched = strip(render(
+    basePayload({
+      terminal_width: 220,
+      quota: {
+        "gemini-5h": { remaining_fraction: 1, reset_time: "1970-01-01T00:00:00Z" },
+        "gemini-weekly": { remaining_fraction: 1, reset_time: "1970-01-01T00:00:00Z" }
+      }
+    }),
+    { config, now }
+  ));
+  assert.ok(untouched.includes("5h: 100% │ 7d: 100%"), untouched);
+  assert.ok(!untouched.includes("Usage "), untouched);
+
+  // Color bands matching local claude-hud: >25% remaining = green (32), 11-25% = brightMagenta (95), <=10% = red (31)
+  const colorCfg = { ...config, color: true };
+  const coloredMid = render(
+    basePayload({
+      terminal_width: 220,
+      quota: {
+        "gemini-5h": { remaining_fraction: 0.57, reset_in_seconds: 43 * 60 },
+        "gemini-weekly": { remaining_fraction: 0.18, reset_in_seconds: (3 * 24 + 3) * 3600 }
+      }
+    }),
+    { config: colorCfg, now }
+  );
+  assert.ok(coloredMid.includes("\x1b[32m57%\x1b[0m"), coloredMid);
+  assert.ok(coloredMid.includes("\x1b[95m18%\x1b[0m"), coloredMid);
+
+  const coloredCritical = render(
+    basePayload({
+      terminal_width: 220,
+      quota: {
+        "gemini-5h": { remaining_fraction: 0.08, reset_in_seconds: 12 * 60 },
+        "gemini-weekly": { remaining_fraction: 0.90, reset_in_seconds: (5 * 24) * 3600 }
+      }
+    }),
+    { config: colorCfg, now }
+  );
+  assert.ok(coloredCritical.includes("\x1b[31m8%\x1b[0m"), coloredCritical);
+  assert.ok(coloredCritical.includes("\x1b[32m90%\x1b[0m"), coloredCritical);
+});
+
 test("mergeSubagents hides unmatched historical completed agents, matches CLI prompt-in-role, and keeps deterministic order", () => {
   const config = {
     ...defaultConfig(),

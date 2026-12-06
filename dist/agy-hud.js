@@ -204,6 +204,7 @@ function defaultConfig() {
     toolsScope: "turn",
     contextValue: "both",
     usageValue: "remaining",
+    usageStyle: "compact",
     debug: false
   };
 }
@@ -270,6 +271,9 @@ function merge(base, patch) {
   }
   if (typeof patch.context_value === "string" && patch.context_value !== "") base.contextValue = patch.context_value;
   if (typeof patch.usage_value === "string" && patch.usage_value !== "") base.usageValue = patch.usage_value;
+  if (patch.usage_style === "compact" || patch.usage_style === "bar") {
+    base.usageStyle = patch.usage_style;
+  }
   if (typeof patch.debug === "boolean") base.debug = patch.debug;
   return base;
 }
@@ -1756,6 +1760,7 @@ var colorGreen = "\x1B[32m";
 var colorYellow = "\x1B[33m";
 var colorCyan = "\x1B[36m";
 var colorMagenta = "\x1B[35m";
+var colorBrightMagenta = "\x1B[95m";
 var colorRed = "\x1B[31m";
 var colorOrange = "\x1B[38;5;208m";
 var colorMuted = "\x1B[90m";
@@ -1868,10 +1873,13 @@ function renderMultiline(payload, config, width, modelSegment, ctxPct, quota, br
     if (visibleLen(ctx) > width) {
       ctx = `Context ${formatInt(ctxPct)}%`;
     }
-    let usage2 = usageLabel(config, quota, true);
-    if (usage2 !== "" && visibleLen(usage2) > width) {
-      usage2 = usageLabel(config, quota, false);
-    }
+    const usageSegments = config.usageStyle === "compact" ? compactQuotaSegments(config, quota) : (() => {
+      let usage2 = usageLabel(config, quota, true);
+      if (usage2 !== "" && visibleLen(usage2) > width) {
+        usage2 = usageLabel(config, quota, false);
+      }
+      return usage2 ? [usage2] : [];
+    })();
     const { full: tokFull, ttft, speed } = tokenParts(tokenMetrics, config);
     const sessionModel = payload.model?.display_name || payload.model?.id || "";
     const orchLabel = (tokFull !== "" || ttft !== "" || speed !== "") && config.showModel && tokenMetrics?.model && /orchestrator/i.test(sessionModel) ? colorize(shortModelName(tokenMetrics.model), colorBlue, config.color) : "";
@@ -1887,7 +1895,7 @@ function renderMultiline(payload, config, width, modelSegment, ctxPct, quota, br
       confirmSeg,
       costText,
       ctx,
-      usage2,
+      ...usageSegments,
       orchLabel,
       tokFull,
       ttft,
@@ -2744,7 +2752,29 @@ function contextPercent(ctx) {
   }
   return clampInt(Math.trunc(upstream + 0.5));
 }
+function compactQuotaColor(usagePct) {
+  if (usagePct >= 90) return colorRed;
+  if (usagePct >= 75) return colorBrightMagenta;
+  return colorGreen;
+}
+function compactWindowLabel(config, window) {
+  const prefix = window.label === "W" ? "7d" : window.label || "Usage";
+  const rawVal = usageValue(config, window, true);
+  const val = window.usagePct !== void 0 ? colorize(rawVal, compactQuotaColor(window.usagePct), config.color) : rawVal;
+  const reset = window.reset !== "" ? colorize(inlineResetSuffix(config, window.reset), colorMuted, config.color) : "";
+  return `${colorize(`${prefix}:`, colorMuted, config.color)} ${val}${reset}`;
+}
+function compactQuotaSegments(config, quota) {
+  if (quota.windows.length > 0) {
+    return quota.windows.map((window) => compactWindowLabel(config, window));
+  }
+  return quota.selected !== null ? [compactWindowLabel(config, quota.selected)] : [];
+}
 function usageLabel(config, quota, withBar) {
+  if (config.usageStyle === "compact") {
+    const segments = compactQuotaSegments(config, quota);
+    return segments.join(" \u2502 ");
+  }
   if (quota.windows.length > 1) {
     return `Usage ${quota.windows.map((window2) => usageWindowLabel(config, window2, withBar)).join(" |  ")}`;
   }

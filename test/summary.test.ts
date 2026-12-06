@@ -13,6 +13,7 @@ function classicConfig() {
     showPlan: true,
     flowHeader: false,
     contextValue: "percent",
+    usageStyle: "bar" as const,
     showTokenSpeed: false,
     showTtft: true,
     showCacheHit: false,

@@ -33,6 +33,7 @@ test("default config matches fork defaults", () => {
   assert.equal(got.debug, false);
   assert.equal(got.contextValue, "both");
   assert.equal(got.usageValue, "remaining");
+  assert.equal(got.usageStyle, "compact");
 });
 
 test("load merges partial overrides", () => {

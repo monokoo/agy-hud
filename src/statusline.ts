@@ -13,6 +13,7 @@ const colorGreen = "\x1b[32m";
 const colorYellow = "\x1b[33m";
 const colorCyan = "\x1b[36m";
 const colorMagenta = "\x1b[35m";
+const colorBrightMagenta = "\x1b[95m";
 const colorRed = "\x1b[31m";
 const colorOrange = "\x1b[38;5;208m";
 const colorMuted = "\x1b[90m";
@@ -239,10 +240,15 @@ function renderMultiline(
     if (visibleLen(ctx) > width) {
       ctx = `Context ${formatInt(ctxPct)}%`;
     }
-    let usage = usageLabel(config, quota, true);
-    if (usage !== "" && visibleLen(usage) > width) {
-      usage = usageLabel(config, quota, false);
-    }
+    const usageSegments = config.usageStyle === "compact"
+      ? compactQuotaSegments(config, quota)
+      : (() => {
+          let usage = usageLabel(config, quota, true);
+          if (usage !== "" && visibleLen(usage) > width) {
+            usage = usageLabel(config, quota, false);
+          }
+          return usage ? [usage] : [];
+        })();
     const { full: tokFull, ttft, speed } = tokenParts(tokenMetrics, config);
     const sessionModel = payload.model?.display_name || payload.model?.id || "";
     const orchLabel = (tokFull !== "" || ttft !== "" || speed !== "") && config.showModel && tokenMetrics?.model && /orchestrator/i.test(sessionModel)
@@ -264,7 +270,7 @@ function renderMultiline(
       confirmSeg,
       costText,
       ctx,
-      usage,
+      ...usageSegments,
       orchLabel,
       tokFull,
       ttft,
@@ -1329,7 +1335,36 @@ function contextPercent(ctx: Payload["context_window"]): number {
   return clampInt(Math.trunc(upstream + 0.5));
 }
 
+function compactQuotaColor(usagePct: number): string {
+  if (usagePct >= 90) return colorRed;
+  if (usagePct >= 75) return colorBrightMagenta;
+  return colorGreen;
+}
+
+function compactWindowLabel(config: Config, window: QuotaWindowDisplay): string {
+  const prefix = window.label === "W" ? "7d" : window.label || "Usage";
+  const rawVal = usageValue(config, window, true);
+  const val = window.usagePct !== undefined
+    ? colorize(rawVal, compactQuotaColor(window.usagePct), config.color)
+    : rawVal;
+  const reset = window.reset !== ""
+    ? colorize(inlineResetSuffix(config, window.reset), colorMuted, config.color)
+    : "";
+  return `${colorize(`${prefix}:`, colorMuted, config.color)} ${val}${reset}`;
+}
+
+function compactQuotaSegments(config: Config, quota: QuotaDisplay): string[] {
+  if (quota.windows.length > 0) {
+    return quota.windows.map(window => compactWindowLabel(config, window));
+  }
+  return quota.selected !== null ? [compactWindowLabel(config, quota.selected)] : [];
+}
+
 function usageLabel(config: Config, quota: QuotaDisplay, withBar: boolean): string {
+  if (config.usageStyle === "compact") {
+    const segments = compactQuotaSegments(config, quota);
+    return segments.join(" │ ");
+  }
   if (quota.windows.length > 1) {
     return `Usage ${quota.windows.map(window => usageWindowLabel(config, window, withBar)).join(" |  ")}`;
   }

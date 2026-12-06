@@ -13,6 +13,7 @@ function defaultConfig(): Config {
     showPlan: true,
     flowHeader: false,
     contextValue: "percent",
+    usageStyle: "bar",
     showTokenSpeed: false,
     showTtft: true,
     showCacheHit: false,

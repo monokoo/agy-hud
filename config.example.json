@@ -26,5 +26,6 @@
   "tools_max_items": 5,
   "tools_scope": "turn",
   "context_value": "both",
-  "usage_value": "remaining"
+  "usage_value": "remaining",
+  "usage_style": "compact"
 }

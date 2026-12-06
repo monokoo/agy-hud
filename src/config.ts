@@ -3,6 +3,7 @@ import fs from "node:fs";
 export type TitleSource = "title" | "auto" | "first_prompt" | "both";
 export type TitlePriority = "low" | "high";
 export type ToolsScope = "turn" | "session";
+export type UsageStyle = "compact" | "bar";
 
 export interface Config {
   showModel: boolean;
@@ -35,6 +36,7 @@ export interface Config {
   toolsScope: ToolsScope;
   contextValue: string;
   usageValue: string;
+  usageStyle: UsageStyle;
   debug: boolean;
 }
 
@@ -70,6 +72,7 @@ export function defaultConfig(): Config {
     toolsScope: "turn",
     contextValue: "both",
     usageValue: "remaining",
+    usageStyle: "compact",
     debug: false
   };
 }
@@ -155,6 +158,9 @@ function merge(base: Config, patch: Record<string, unknown>): Config {
   }
   if (typeof patch.context_value === "string" && patch.context_value !== "") base.contextValue = patch.context_value;
   if (typeof patch.usage_value === "string" && patch.usage_value !== "") base.usageValue = patch.usage_value;
+  if (patch.usage_style === "compact" || patch.usage_style === "bar") {
+    base.usageStyle = patch.usage_style;
+  }
   if (typeof patch.debug === "boolean") base.debug = patch.debug;
   return base;
 }
