@@ -278,10 +278,16 @@ function gitBranchFromPayload(payload: Payload): string {
 }
 
 function shouldUseProcessCWD(payloadCWD: string): boolean {
+  let currentCWD: string;
+  try {
+    currentCWD = process.cwd();
+  } catch {
+    return false;
+  }
   if (payloadCWD.trim() === "") {
     return true;
   }
-  return path.basename(process.cwd()) === path.basename(payloadCWD);
+  return path.basename(currentCWD) === path.basename(payloadCWD);
 }
 
 function validGitCandidatePath(candidate: string): boolean {

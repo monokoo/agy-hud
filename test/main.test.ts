@@ -660,6 +660,58 @@ test("renderStatusline does not show git segment when branch cannot be resolved"
   assert.doesNotMatch(strip(renderStatusline(payload, defaultConfig(), null)), //);
 });
 
+test("renderStatusline survives when process cwd has been removed", () => {
+  const removed = fs.mkdtempSync(path.join(os.tmpdir(), "agy-hud-removed-"));
+  const oldCwd = process.cwd();
+  const originalCwdFn = process.cwd;
+  let removedLiveCwd = false;
+  try {
+    if (process.platform !== "win32") {
+      process.chdir(removed);
+      fs.rmSync(removed, { recursive: true, force: true });
+      removedLiveCwd = true;
+    } else {
+      fs.rmSync(removed, { recursive: true, force: true });
+      process.cwd = () => {
+        const err = new Error("ENOENT: no such file or directory, uv_cwd") as NodeJS.ErrnoException;
+        err.code = "ENOENT";
+        throw err;
+      };
+    }
+
+    const withPayloadCwd = JSON.stringify({
+      cwd: removed,
+      model: { display_name: "Gemini 3.5 Flash (High)" },
+      context_window: { used_percentage: 12 },
+      agent_state: "idle",
+      plan_tier: "Google AI Pro",
+      terminal_width: 120
+    });
+    const outWithCwd = strip(renderStatusline(withPayloadCwd, defaultConfig(), null));
+    assert.match(outWithCwd, /3\.5 Flash High/);
+    assert.ok(outWithCwd.includes(path.basename(removed)));
+    assert.doesNotMatch(outWithCwd, //);
+
+    const withoutPayloadCwd = JSON.stringify({
+      cwd: "",
+      model: { display_name: "Gemini 3.5 Flash (High)" },
+      context_window: { used_percentage: 12 },
+      agent_state: "idle",
+      plan_tier: "Google AI Pro",
+      terminal_width: 120
+    });
+    const outWithoutCwd = strip(renderStatusline(withoutPayloadCwd, defaultConfig(), null));
+    assert.match(outWithoutCwd, /3\.5 Flash High/);
+    assert.doesNotMatch(outWithoutCwd, //);
+  } finally {
+    process.cwd = originalCwdFn;
+    if (removedLiveCwd) {
+      process.chdir(oldCwd);
+    }
+    fs.rmSync(removed, { recursive: true, force: true });
+  }
+});
+
 test("renderStatusline fallbacks for empty and malformed input", () => {
   for (const input of ["", "not json", "{'bad':"]) {
     assert.equal(renderStatusline(input, defaultConfig(), null), "agy-hud");

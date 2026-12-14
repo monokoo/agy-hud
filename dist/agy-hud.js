@@ -4319,10 +4319,16 @@ function gitBranchFromPayload(payload) {
   return "";
 }
 function shouldUseProcessCWD(payloadCWD) {
+  let currentCWD;
+  try {
+    currentCWD = process.cwd();
+  } catch {
+    return false;
+  }
   if (payloadCWD.trim() === "") {
     return true;
   }
-  return import_node_path9.default.basename(process.cwd()) === import_node_path9.default.basename(payloadCWD);
+  return import_node_path9.default.basename(currentCWD) === import_node_path9.default.basename(payloadCWD);
 }
 function validGitCandidatePath(candidate) {
   const trimmed = candidate.trim();
