@@ -164,7 +164,7 @@ test("collectActivity reads transcript.jsonl from brainDir safely", () => {
   }
 });
 
-test("collectActivity enriches subagent title, model, duration, and token usage from subagent transcript", () => {
+test("collectActivity enriches subagent concrete model from subagent transcript without computing tokens", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-hud-sub-"));
   const parentId = "parent-1";
   const subId = "sub-123";
@@ -224,14 +224,14 @@ test("collectActivity enriches subagent title, model, duration, and token usage 
     assert.equal(sub.status, "completed");
     assert.equal(sub.model, "gemini-3.5-flash-lite");
     assert.equal(sub.title, "Package Version Reader");
-    // Latest turn context size (input + cache_read + output), matching main session token semantics.
-    assert.equal(sub.totalTokens, 3452 + 2022 + 63);
+    assert.equal(sub.totalTokens, undefined);
     assert.equal(sub.startedAtMs, Date.parse("2026-12-04T18:11:12Z"));
     assert.equal(sub.endedAtMs, Date.parse("2026-12-04T18:11:15Z"));
 
     // On idle, completed subagents are hidden so their transcripts must not be opened.
     const idleSnap = collectActivity(parentId, { brainDir: dir, agentState: "idle" });
     assert.ok(idleSnap);
+    assert.equal(idleSnap.subagents[0].model, "flash_lite");
     assert.equal(idleSnap.subagents[0].totalTokens, undefined);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -668,8 +668,8 @@ test("collectActivity preserves early skills, mcps, and subagent IDs across larg
     const lw = first.subagents.find(s => s.role === "long-worker");
     assert.ok(lw);
     assert.equal(lw.id, subId);
-    assert.equal(lw.model, "gemini-4-neon-xhigh");
-    assert.equal(lw.totalTokens, 4000 + 200000 + 1200);
+    assert.equal(lw.model, "Gemini 4 Neon (High)");
+    assert.equal(lw.totalTokens, undefined);
     assert.equal(lw.startedAtMs, Date.parse("2026-12-10T03:00:02Z"));
 
     // Second read should hit the incremental prefix cache with identical results.

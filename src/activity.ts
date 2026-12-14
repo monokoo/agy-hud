@@ -74,7 +74,6 @@ interface RawToolCall {
 const defaultMaxBytes = 2 * 1024 * 1024;
 const subagentInitialTailBytes = 64 * 1024;
 const subagentMaxBytes = 256 * 1024;
-const subagentHeadBytes = 512;
 const maxTruncatedStatusBytes = 512 * 1024;
 const prefixChunkBytes = 512 * 1024;
 const maxPrefixScanBytes = 24 * 1024 * 1024;
@@ -188,96 +187,39 @@ function buildSubagentTitle(role: string, typeName: string, prompt: string): str
   return promptTitle || cleanRole || cleanType || "subagent";
 }
 
-interface SubagentMetrics {
-  model?: string;
-  totalTokens?: number;
-  startedAtMs?: number;
-  endedAtMs?: number;
+const aliasSubagentModels = new Set(["inherit", "flash_lite", "flash-lite", "flash", "pro"]);
+
+function needsConcreteSubagentModel(model: string | undefined): boolean {
+  const clean = model?.trim().toLowerCase() ?? "";
+  return clean === "" || aliasSubagentModels.has(clean);
 }
 
-function extractSubagentMetricsFromTail(transcriptText: string): Omit<SubagentMetrics, "startedAtMs"> & { firstSeenAtMs?: number } {
-  let model: string | undefined;
-  let totalTokens: number | undefined;
-  let endedAtMs: number | undefined;
-  let firstSeenAtMs: number | undefined;
-
+function extractSubagentModelFromTail(transcriptText: string): string | undefined {
   const lines = transcriptText.split("\n");
   for (let i = lines.length - 1; i >= 0; i -= 1) {
     const line = lines[i];
     if (line.length < 10) continue;
     const head = line.slice(0, 260);
-    if (endedAtMs === undefined) {
-      const ts = extractCreatedAtMs(line, head);
-      if (ts !== undefined) endedAtMs = ts;
+    if (!/"type"\s*:\s*"PLANNER_RESPONSE"/.test(head)) continue;
+    let entry: { model?: unknown };
+    try {
+      entry = JSON.parse(line) as { model?: unknown };
+    } catch {
+      continue;
     }
-    if (totalTokens === undefined && /"type"\s*:\s*"PLANNER_RESPONSE"/.test(head)) {
-      let entry: {
-        model?: unknown;
-        input_tokens?: unknown;
-        cache_read_tokens?: unknown;
-        output_tokens?: unknown;
-        created_at?: unknown;
-      };
-      try {
-        entry = JSON.parse(line) as typeof entry;
-      } catch {
-        continue;
-      }
-      if (model === undefined && typeof entry.model === "string" && entry.model.trim() !== "") {
-        model = entry.model.trim();
-      }
-      const pos = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v > 0 ? v : 0);
-      const stepTokens = pos(entry.input_tokens) + pos(entry.cache_read_tokens) + pos(entry.output_tokens);
-      if (stepTokens > 0) {
-        totalTokens = stepTokens;
-      }
-      if (endedAtMs === undefined) {
-        const ts = parseIsoMs(entry.created_at);
-        if (ts !== undefined) endedAtMs = ts;
-      }
-    }
-    if (endedAtMs !== undefined && model !== undefined && totalTokens !== undefined) {
-      break;
+    if (typeof entry.model === "string" && entry.model.trim() !== "") {
+      return entry.model.trim();
     }
   }
-
-  for (let i = 0; i < lines.length; i += 1) {
-    const line = lines[i];
-    if (line.length < 10) continue;
-    const ts = extractCreatedAtMs(line);
-    if (ts !== undefined) {
-      firstSeenAtMs = ts;
-      break;
-    }
-  }
-
-  return { model, totalTokens, endedAtMs, firstSeenAtMs };
+  return undefined;
 }
 
-function readSubagentMetrics(filePath: string, needStart: boolean): SubagentMetrics | null {
+function readSubagentModel(filePath: string): string | undefined {
   let fd: number | undefined;
   try {
     fd = fs.openSync(filePath, "r");
     const stat = fs.fstatSync(fd);
-    if (stat.size <= 0) return null;
-
-    let startedAtMs: number | undefined;
-    if (needStart) {
-      const headLen = Math.min(stat.size, subagentHeadBytes);
-      const headBuf = Buffer.allocUnsafe(headLen);
-      const headRead = fs.readSync(fd, headBuf, 0, headLen, 0);
-      if (headRead > 0) {
-        const headText = headBuf.toString("utf8", 0, headRead);
-        for (const line of headText.split("\n")) {
-          if (line.length < 10) continue;
-          const ts = extractCreatedAtMs(line);
-          if (ts !== undefined) {
-            startedAtMs = ts;
-            break;
-          }
-        }
-      }
-    }
+    if (stat.size <= 0) return undefined;
 
     const readTailFromFd = (windowBytes: number): string => {
       const readSize = Math.min(stat.size, windowBytes);
@@ -294,25 +236,14 @@ function readSubagentMetrics(filePath: string, needStart: boolean): SubagentMetr
     };
 
     const initialText = readTailFromFd(subagentInitialTailBytes);
-    let tailMetrics = initialText ? extractSubagentMetricsFromTail(initialText) : {};
-    if (
-      (tailMetrics.model === undefined || tailMetrics.totalTokens === undefined) &&
-      stat.size > subagentInitialTailBytes
-    ) {
-      const widerText = readTailFromFd(subagentMaxBytes);
-      if (widerText) {
-        tailMetrics = extractSubagentMetricsFromTail(widerText);
-      }
+    const model = initialText ? extractSubagentModelFromTail(initialText) : undefined;
+    if (model !== undefined || stat.size <= subagentInitialTailBytes) {
+      return model;
     }
-
-    return {
-      model: tailMetrics.model,
-      totalTokens: tailMetrics.totalTokens,
-      startedAtMs: startedAtMs ?? tailMetrics.firstSeenAtMs,
-      endedAtMs: tailMetrics.endedAtMs
-    };
+    const widerText = readTailFromFd(subagentMaxBytes);
+    return widerText ? extractSubagentModelFromTail(widerText) : undefined;
   } catch {
-    return null;
+    return undefined;
   } finally {
     if (fd !== undefined) {
       try {
@@ -1605,7 +1536,7 @@ export function collectActivity(conversationId: unknown, opts: CollectActivityOp
 
   const enrichCandidates = snapshot.subagents
     .filter(sub => {
-      if (!sub.id) return false;
+      if (!sub.id || !needsConcreteSubagentModel(sub.model)) return false;
       const isRunning =
         sub.status === "running" ||
         runningNames.has(sub.role.toLowerCase()) ||
@@ -1623,16 +1554,8 @@ export function collectActivity(conversationId: unknown, opts: CollectActivityOp
     if (!sub.id) continue;
     const subPath = resolveTranscriptPath(sub.id, opts.homedir, opts.brainDir);
     if (!subPath) continue;
-    const metrics = readSubagentMetrics(subPath, sub.startedAtMs === undefined);
-    if (!metrics) continue;
-    if (metrics.model) sub.model = metrics.model;
-    if (metrics.totalTokens !== undefined) sub.totalTokens = metrics.totalTokens;
-    if (sub.startedAtMs === undefined && metrics.startedAtMs !== undefined) {
-      sub.startedAtMs = metrics.startedAtMs;
-    }
-    if (sub.status === "completed" && sub.endedAtMs === undefined && metrics.endedAtMs !== undefined) {
-      sub.endedAtMs = metrics.endedAtMs;
-    }
+    const model = readSubagentModel(subPath);
+    if (model) sub.model = model;
   }
   return snapshot;
 }

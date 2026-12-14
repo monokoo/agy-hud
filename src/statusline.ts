@@ -253,8 +253,7 @@ export function render(payload: Payload, opts: RenderOptions): string {
       opts.tokenMetrics ?? null,
       rawTitle,
       opts.workspaceEnv ?? null,
-      opts.activity ?? null,
-      opts.now ?? new Date()
+      opts.activity ?? null
     );
   }
   return renderSingleLine(payload, config, width, modelSegment, ctxPct, quota, stateLabel, opts.tokenMetrics ?? null, rawTitle);
@@ -272,8 +271,7 @@ function renderMultiline(
   tokenMetrics: TokenMetrics | null,
   rawTitle: unknown,
   workspaceEnv: WorkspaceEnv | null,
-  activity: ActivitySnapshot | null,
-  now: Date
+  activity: ActivitySnapshot | null
 ): string {
   const modelPart = modelSegment !== "" ? colorize(modelSegment, colorBlue, config.color) : "";
   const cwdPart = config.showCWD && payload.cwd ? colorize(withIcon(config, " ", "") + path.basename(payload.cwd), colorYellow, config.color) : "";
@@ -433,7 +431,7 @@ function renderMultiline(
     if (skillsLine !== "") lines.push(skillsLine);
     if (mcpsLine !== "") lines.push(mcpsLine);
   }
-  lines.push(...renderAgentsLines(payload, activity, config, width, now));
+  lines.push(...renderAgentsLines(payload, activity, config, width));
   lines.push(...renderTodoLines(activity, config, width));
   return lines.join("\n");
 }
@@ -701,27 +699,6 @@ function formatSubagentModel(raw: string | undefined, payload: Payload): string 
     return parent ? normalizeSubagentModelString(parent, payload.model?.effort) : "";
   }
   return normalizeSubagentModelString(value);
-}
-
-function formatSubagentDuration(
-  startedAtMs: number | undefined,
-  endedAtMs: number | undefined,
-  status: SubagentStatus,
-  nowMs: number
-): string {
-  if (startedAtMs === undefined || !Number.isFinite(startedAtMs)) return "";
-  const end = status === "running" ? nowMs : (endedAtMs ?? nowMs);
-  const diffSec = Math.max(0, Math.round((end - startedAtMs) / 1000));
-  if (diffSec < 1) return "<1s";
-  if (diffSec < 60) return `${diffSec}s`;
-  if (diffSec < 3600) {
-    const mins = Math.floor(diffSec / 60);
-    const secs = diffSec % 60;
-    return secs > 0 ? `${mins}m${secs}s` : `${mins}m`;
-  }
-  const hrs = Math.floor(diffSec / 3600);
-  const mins = Math.floor((diffSec % 3600) / 60);
-  return mins > 0 ? `${hrs}h${mins}m` : `${hrs}h`;
 }
 
 function normalizeSubagentStatus(raw: unknown): SubagentStatus {
@@ -994,8 +971,7 @@ function renderSubagentChip(
   payload: Payload,
   parentModel: string,
   config: Config,
-  maxChipWidth: number,
-  nowMs: number
+  maxChipWidth: number
 ): string {
   const c = config.color;
   const marker = sub.status === "running"
@@ -1013,12 +989,6 @@ function renderSubagentChip(
   const modelDiffers = Boolean(modelLabel && parentModel && modelLabel !== parentModel);
   const modelColor = modelDiffers ? colorMagenta : colorBlue;
 
-  const durLabel = formatSubagentDuration(sub.startedAtMs, sub.endedAtMs, sub.status, nowMs);
-  const tokLabel = typeof sub.totalTokens === "number" && Number.isFinite(sub.totalTokens) && sub.totalTokens > 0
-    ? formatTokens(sub.totalTokens)
-    : "";
-  const statParts = [durLabel, tokLabel].filter(Boolean);
-  const statsSuffix = statParts.length > 0 ? colorize(` (${statParts.join("·")})`, colorMuted, c) : "";
   const modelSuffix = modelLabel
     ? `${colorize(" · ", colorMuted, c)}${colorize(modelLabel, modelColor, c)}`
     : "";
@@ -1027,16 +997,11 @@ function renderSubagentChip(
   const lead = `${marker} `;
   const preferredLabelCap = 24;
 
-  // Always preserve model+effort first; drop optional stats before clipping label, and never drop
-  // the model on ultra-narrow screens when the model itself can fit alongside the status marker.
-  for (const [suffix, minLabel] of [
-    [modelSuffix + statsSuffix, 6],
-    [modelSuffix, 6],
-    [modelSuffix, 3]
-  ] as const) {
-    const avail = Math.min(preferredLabelCap, maxChipWidth - visibleLen(lead) - visibleLen(suffix));
+  // Always preserve model+effort first, clipping label when space is tight.
+  for (const minLabel of [6, 3] as const) {
+    const avail = Math.min(preferredLabelCap, maxChipWidth - visibleLen(lead) - visibleLen(modelSuffix));
     if (avail >= minLabel) {
-      return `${lead}${colorize(clipText(label, avail), labelColor, c)}${suffix}`;
+      return `${lead}${colorize(clipText(label, avail), labelColor, c)}${modelSuffix}`;
     }
   }
   if (modelLabel) {
@@ -1049,21 +1014,19 @@ function renderAgentsLines(
   payload: Payload,
   activity: ActivitySnapshot | null,
   config: Config,
-  width: number,
-  now: Date
+  width: number
 ): string[] {
   if (!config.showAgents) return [];
   const subagents = mergeSubagents(payload, activity, config);
   if (subagents.length === 0) return [];
 
   const c = config.color;
-  const nowMs = now.getTime();
   const parentModel = formatSubagentModel(undefined, payload);
   const prefix = colorize(`Agents (${subagents.length}): `, colorMuted, c);
   const sep = colorize(" │ ", colorMuted, c);
   const firstLineChipCap = Math.max(12, width - visibleLen(prefix));
   const renderChip = (sub: SubagentActivity, cap: number) =>
-    renderSubagentChip(sub, payload, parentModel, config, cap, nowMs);
+    renderSubagentChip(sub, payload, parentModel, config, cap);
 
   const maxLines = 2;
   const lines: string[] = [];

@@ -1194,7 +1194,6 @@ var import_node_path5 = __toESM(require("node:path"));
 var defaultMaxBytes = 2 * 1024 * 1024;
 var subagentInitialTailBytes = 64 * 1024;
 var subagentMaxBytes = 256 * 1024;
-var subagentHeadBytes = 512;
 var maxTruncatedStatusBytes = 512 * 1024;
 var prefixChunkBytes = 512 * 1024;
 var maxPrefixScanBytes = 24 * 1024 * 1024;
@@ -1288,78 +1287,36 @@ function buildSubagentTitle(role, typeName, prompt) {
   const promptTitle = extractConcisePromptTitle(prompt);
   return promptTitle || cleanRole || cleanType || "subagent";
 }
-function extractSubagentMetricsFromTail(transcriptText) {
-  let model;
-  let totalTokens;
-  let endedAtMs;
-  let firstSeenAtMs;
+var aliasSubagentModels = /* @__PURE__ */ new Set(["inherit", "flash_lite", "flash-lite", "flash", "pro"]);
+function needsConcreteSubagentModel(model) {
+  const clean = model?.trim().toLowerCase() ?? "";
+  return clean === "" || aliasSubagentModels.has(clean);
+}
+function extractSubagentModelFromTail(transcriptText) {
   const lines = transcriptText.split("\n");
   for (let i = lines.length - 1; i >= 0; i -= 1) {
     const line = lines[i];
     if (line.length < 10) continue;
     const head = line.slice(0, 260);
-    if (endedAtMs === void 0) {
-      const ts = extractCreatedAtMs(line, head);
-      if (ts !== void 0) endedAtMs = ts;
+    if (!/"type"\s*:\s*"PLANNER_RESPONSE"/.test(head)) continue;
+    let entry;
+    try {
+      entry = JSON.parse(line);
+    } catch {
+      continue;
     }
-    if (totalTokens === void 0 && /"type"\s*:\s*"PLANNER_RESPONSE"/.test(head)) {
-      let entry;
-      try {
-        entry = JSON.parse(line);
-      } catch {
-        continue;
-      }
-      if (model === void 0 && typeof entry.model === "string" && entry.model.trim() !== "") {
-        model = entry.model.trim();
-      }
-      const pos = (v) => typeof v === "number" && Number.isFinite(v) && v > 0 ? v : 0;
-      const stepTokens = pos(entry.input_tokens) + pos(entry.cache_read_tokens) + pos(entry.output_tokens);
-      if (stepTokens > 0) {
-        totalTokens = stepTokens;
-      }
-      if (endedAtMs === void 0) {
-        const ts = parseIsoMs(entry.created_at);
-        if (ts !== void 0) endedAtMs = ts;
-      }
-    }
-    if (endedAtMs !== void 0 && model !== void 0 && totalTokens !== void 0) {
-      break;
+    if (typeof entry.model === "string" && entry.model.trim() !== "") {
+      return entry.model.trim();
     }
   }
-  for (let i = 0; i < lines.length; i += 1) {
-    const line = lines[i];
-    if (line.length < 10) continue;
-    const ts = extractCreatedAtMs(line);
-    if (ts !== void 0) {
-      firstSeenAtMs = ts;
-      break;
-    }
-  }
-  return { model, totalTokens, endedAtMs, firstSeenAtMs };
+  return void 0;
 }
-function readSubagentMetrics(filePath, needStart) {
+function readSubagentModel(filePath) {
   let fd;
   try {
     fd = import_node_fs7.default.openSync(filePath, "r");
     const stat = import_node_fs7.default.fstatSync(fd);
-    if (stat.size <= 0) return null;
-    let startedAtMs;
-    if (needStart) {
-      const headLen = Math.min(stat.size, subagentHeadBytes);
-      const headBuf = Buffer.allocUnsafe(headLen);
-      const headRead = import_node_fs7.default.readSync(fd, headBuf, 0, headLen, 0);
-      if (headRead > 0) {
-        const headText = headBuf.toString("utf8", 0, headRead);
-        for (const line of headText.split("\n")) {
-          if (line.length < 10) continue;
-          const ts = extractCreatedAtMs(line);
-          if (ts !== void 0) {
-            startedAtMs = ts;
-            break;
-          }
-        }
-      }
-    }
+    if (stat.size <= 0) return void 0;
     const readTailFromFd = (windowBytes) => {
       const readSize = Math.min(stat.size, windowBytes);
       const startOffset = stat.size - readSize;
@@ -1374,21 +1331,14 @@ function readSubagentMetrics(filePath, needStart) {
       return text;
     };
     const initialText = readTailFromFd(subagentInitialTailBytes);
-    let tailMetrics = initialText ? extractSubagentMetricsFromTail(initialText) : {};
-    if ((tailMetrics.model === void 0 || tailMetrics.totalTokens === void 0) && stat.size > subagentInitialTailBytes) {
-      const widerText = readTailFromFd(subagentMaxBytes);
-      if (widerText) {
-        tailMetrics = extractSubagentMetricsFromTail(widerText);
-      }
+    const model = initialText ? extractSubagentModelFromTail(initialText) : void 0;
+    if (model !== void 0 || stat.size <= subagentInitialTailBytes) {
+      return model;
     }
-    return {
-      model: tailMetrics.model,
-      totalTokens: tailMetrics.totalTokens,
-      startedAtMs: startedAtMs ?? tailMetrics.firstSeenAtMs,
-      endedAtMs: tailMetrics.endedAtMs
-    };
+    const widerText = readTailFromFd(subagentMaxBytes);
+    return widerText ? extractSubagentModelFromTail(widerText) : void 0;
   } catch {
-    return null;
+    return void 0;
   } finally {
     if (fd !== void 0) {
       try {
@@ -2443,7 +2393,7 @@ function collectActivity(conversationId, opts = {}) {
   const toolsScope = opts.toolsScope ?? "turn";
   const runningNames = new Set((opts.runningSubagentNames ?? []).map((n) => n.toLowerCase()));
   const enrichCandidates = snapshot.subagents.filter((sub) => {
-    if (!sub.id) return false;
+    if (!sub.id || !needsConcreteSubagentModel(sub.model)) return false;
     const isRunning = sub.status === "running" || runningNames.has(sub.role.toLowerCase()) || sub.prompt !== void 0 && runningNames.has(sub.prompt.toLowerCase());
     return isRunning || !isIdle && !(toolsScope === "turn" && sub.inCurrentTurn === false);
   }).sort((a, b) => {
@@ -2455,16 +2405,8 @@ function collectActivity(conversationId, opts = {}) {
     if (!sub.id) continue;
     const subPath = resolveTranscriptPath(sub.id, opts.homedir, opts.brainDir);
     if (!subPath) continue;
-    const metrics = readSubagentMetrics(subPath, sub.startedAtMs === void 0);
-    if (!metrics) continue;
-    if (metrics.model) sub.model = metrics.model;
-    if (metrics.totalTokens !== void 0) sub.totalTokens = metrics.totalTokens;
-    if (sub.startedAtMs === void 0 && metrics.startedAtMs !== void 0) {
-      sub.startedAtMs = metrics.startedAtMs;
-    }
-    if (sub.status === "completed" && sub.endedAtMs === void 0 && metrics.endedAtMs !== void 0) {
-      sub.endedAtMs = metrics.endedAtMs;
-    }
+    const model = readSubagentModel(subPath);
+    if (model) sub.model = model;
   }
   return snapshot;
 }
@@ -2606,13 +2548,12 @@ function render(payload, opts) {
       opts.tokenMetrics ?? null,
       rawTitle,
       opts.workspaceEnv ?? null,
-      opts.activity ?? null,
-      opts.now ?? /* @__PURE__ */ new Date()
+      opts.activity ?? null
     );
   }
   return renderSingleLine(payload, config, width, modelSegment, ctxPct, quota, stateLabel, opts.tokenMetrics ?? null, rawTitle);
 }
-function renderMultiline(payload, config, width, modelSegment, ctxPct, quota, branch2, stateLabel, tokenMetrics, rawTitle, workspaceEnv, activity, now) {
+function renderMultiline(payload, config, width, modelSegment, ctxPct, quota, branch2, stateLabel, tokenMetrics, rawTitle, workspaceEnv, activity) {
   const modelPart = modelSegment !== "" ? colorize(modelSegment, colorBlue, config.color) : "";
   const cwdPart = config.showCWD && payload.cwd ? colorize(withIcon(config, "\uF07C ", "") + import_node_path6.default.basename(payload.cwd), colorYellow, config.color) : "";
   const gitPart = config.showGitBranch && branch2 !== "" ? colorize(renderGitSegment(branch2, config), colorMagenta, config.color) : "";
@@ -2755,7 +2696,7 @@ function renderMultiline(payload, config, width, modelSegment, ctxPct, quota, br
     if (skillsLine !== "") lines.push(skillsLine);
     if (mcpsLine !== "") lines.push(mcpsLine);
   }
-  lines.push(...renderAgentsLines(payload, activity, config, width, now));
+  lines.push(...renderAgentsLines(payload, activity, config, width));
   lines.push(...renderTodoLines(activity, config, width));
   return lines.join("\n");
 }
@@ -2989,21 +2930,6 @@ function formatSubagentModel(raw, payload) {
   }
   return normalizeSubagentModelString(value);
 }
-function formatSubagentDuration(startedAtMs, endedAtMs, status, nowMs) {
-  if (startedAtMs === void 0 || !Number.isFinite(startedAtMs)) return "";
-  const end = status === "running" ? nowMs : endedAtMs ?? nowMs;
-  const diffSec = Math.max(0, Math.round((end - startedAtMs) / 1e3));
-  if (diffSec < 1) return "<1s";
-  if (diffSec < 60) return `${diffSec}s`;
-  if (diffSec < 3600) {
-    const mins2 = Math.floor(diffSec / 60);
-    const secs = diffSec % 60;
-    return secs > 0 ? `${mins2}m${secs}s` : `${mins2}m`;
-  }
-  const hrs = Math.floor(diffSec / 3600);
-  const mins = Math.floor(diffSec % 3600 / 60);
-  return mins > 0 ? `${hrs}h${mins}m` : `${hrs}h`;
-}
 function normalizeSubagentStatus(raw) {
   if (typeof raw !== "string") return "completed";
   switch (raw.trim().toLowerCase()) {
@@ -3204,29 +3130,21 @@ function subagentChipLabel(sub) {
   }
   return sanitizeTitleText(sub.title) || role || "subagent";
 }
-function renderSubagentChip(sub, payload, parentModel, config, maxChipWidth, nowMs) {
+function renderSubagentChip(sub, payload, parentModel, config, maxChipWidth) {
   const c = config.color;
   const marker = sub.status === "running" ? colorize("\u25D0", colorYellow, c) : sub.status === "failed" ? colorize("\u2717", colorRed, c) : colorize("\u2713", colorGreen, c);
   const labelColor = sub.status === "running" ? colorCyan : sub.status === "failed" ? colorRed : colorMuted;
   const modelLabel = formatSubagentModel(sub.model, payload);
   const modelDiffers = Boolean(modelLabel && parentModel && modelLabel !== parentModel);
   const modelColor = modelDiffers ? colorMagenta : colorBlue;
-  const durLabel = formatSubagentDuration(sub.startedAtMs, sub.endedAtMs, sub.status, nowMs);
-  const tokLabel = typeof sub.totalTokens === "number" && Number.isFinite(sub.totalTokens) && sub.totalTokens > 0 ? formatTokens(sub.totalTokens) : "";
-  const statParts = [durLabel, tokLabel].filter(Boolean);
-  const statsSuffix = statParts.length > 0 ? colorize(` (${statParts.join("\xB7")})`, colorMuted, c) : "";
   const modelSuffix = modelLabel ? `${colorize(" \xB7 ", colorMuted, c)}${colorize(modelLabel, modelColor, c)}` : "";
   const label = subagentChipLabel(sub);
   const lead = `${marker} `;
   const preferredLabelCap = 24;
-  for (const [suffix, minLabel] of [
-    [modelSuffix + statsSuffix, 6],
-    [modelSuffix, 6],
-    [modelSuffix, 3]
-  ]) {
-    const avail = Math.min(preferredLabelCap, maxChipWidth - visibleLen(lead) - visibleLen(suffix));
+  for (const minLabel of [6, 3]) {
+    const avail = Math.min(preferredLabelCap, maxChipWidth - visibleLen(lead) - visibleLen(modelSuffix));
     if (avail >= minLabel) {
-      return `${lead}${colorize(clipText(label, avail), labelColor, c)}${suffix}`;
+      return `${lead}${colorize(clipText(label, avail), labelColor, c)}${modelSuffix}`;
     }
   }
   if (modelLabel) {
@@ -3234,17 +3152,16 @@ function renderSubagentChip(sub, payload, parentModel, config, maxChipWidth, now
   }
   return fit(`${lead}${colorize(label, labelColor, c)}`, maxChipWidth);
 }
-function renderAgentsLines(payload, activity, config, width, now) {
+function renderAgentsLines(payload, activity, config, width) {
   if (!config.showAgents) return [];
   const subagents = mergeSubagents(payload, activity, config);
   if (subagents.length === 0) return [];
   const c = config.color;
-  const nowMs = now.getTime();
   const parentModel = formatSubagentModel(void 0, payload);
   const prefix = colorize(`Agents (${subagents.length}): `, colorMuted, c);
   const sep = colorize(" \u2502 ", colorMuted, c);
   const firstLineChipCap = Math.max(12, width - visibleLen(prefix));
-  const renderChip = (sub, cap) => renderSubagentChip(sub, payload, parentModel, config, cap, nowMs);
+  const renderChip = (sub, cap) => renderSubagentChip(sub, payload, parentModel, config, cap);
   const maxLines = 2;
   const lines = [];
   let current = prefix;

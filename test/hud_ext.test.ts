@@ -170,7 +170,7 @@ test("renders env, running/completed tools, skills, mcps, steps, and subagents l
   assert.ok(lines.some(l => l === "✓ Skills (2): commit, agy-customizations"), out);
   assert.ok(lines.some(l => l === "✓ MCPs (1): memory"), out);
   assert.ok(!lines.some(l => l === "⚠ Confirm │ ⚙ 1 bg"), out);
-  assert.ok(lines.some(l => l === "Agents (2): ◐ Test Runner · 4 Neon High (14s·42k) │ ✓ Codebase Researcher · 3.5 Flash Lite (3s·16k)"), out);
+  assert.ok(lines.some(l => l === "Agents (2): ◐ Test Runner · 4 Neon High │ ✓ Codebase Researcher · 3.5 Flash Lite"), out);
   assert.ok(lines.some(l => l === "✓ 1. Build parser"), out);
   assert.ok(lines.some(l => l === "◐ 2. Wire renderer"), out);
   assert.ok(lines.some(l => l === "○ 3. Verify live"), out);
@@ -256,7 +256,7 @@ test("flow_header packs header, context, usage, cache/speed, and env into one li
   assert.ok(narrow.includes("Cache hit 97.3%") && narrow.includes("92 tok/s") && narrow.includes("1 AGENTS.md"), narrow);
 });
 
-test("compact agent line clips long labels to fit screen width while preserving model, duration, and tokens", () => {
+test("compact agent line clips long labels to fit screen width while preserving model without duration or tokens", () => {
   const config = {
     ...defaultConfig(),
     color: false,
@@ -285,7 +285,9 @@ test("compact agent line clips long labels to fit screen width while preserving 
   }));
   const agentLine = out.split("\n").find(l => l.startsWith("Agents (1): "));
   assert.ok(agentLine, out);
-  assert.ok(agentLine.includes("… · 3.5 Flash Lite (12s·16k)"), agentLine);
+  assert.ok(agentLine.includes("… · 3.5 Flash Lite"), agentLine);
+  assert.ok(!agentLine.includes("12s"), agentLine);
+  assert.ok(!agentLine.includes("16k"), agentLine);
   assert.ok(agentLine.length <= 66, agentLine);
 });
 
@@ -357,7 +359,7 @@ test("hides completed subagents when idle or from earlier turns, while keeping r
     }
   ));
   assert.ok(!activeTurn.includes("Package Version Reader"), activeTurn);
-  assert.ok(activeTurn.includes("Agents (2): ◐ Test Runner · 4 Neon High (10s·12k) │ ✓ Code Analyzer · 3.5 Flash Lite (4s·9k)"), activeTurn);
+  assert.ok(activeTurn.includes("Agents (2): ◐ Test Runner · 4 Neon High │ ✓ Code Analyzer · 3.5 Flash Lite"), activeTurn);
 
   // Idle state: hides all completed subagents, keeps only still-running ones.
   const idleWithRunning = strip(render(
@@ -383,7 +385,8 @@ test("hides completed subagents when idle or from earlier turns, while keeping r
     }
   ));
   assert.ok(!idleWithRunning.includes("Code Analyzer"), idleWithRunning);
-  assert.ok(idleWithRunning.includes("Agents (1): ◐ Test Runner · 4 Neon High (10s·12k)"), idleWithRunning);
+  assert.ok(idleWithRunning.includes("Agents (1): ◐ Test Runner · 4 Neon High"), idleWithRunning);
+  assert.ok(!idleWithRunning.includes("10s·12k"), idleWithRunning);
 
   // Idle state with only completed subagents: zero Agent lines rendered.
   const idleAllDone = strip(render(
@@ -461,7 +464,7 @@ test("mergeSubagents matches most recent same-role subagent, never crosses disti
       now: new Date("2026-12-04T18:12:08Z")
     }
   ));
-  assert.ok(out.includes("Agents (2): ◐ Researcher · 4 Neon High (8s·12k) │ ◐ Brand New Role · 4 Neon High"), out);
+  assert.ok(out.includes("Agents (2): ◐ Researcher · 4 Neon High │ ◐ Brand New Role · 4 Neon High"), out);
   assert.ok(!out.includes("Old task from 2 hours ago"), out);
 
   // Explicit empty payload.subagents suppresses stale transcript-only running entries.
@@ -653,7 +656,7 @@ test("mergeSubagents hides unmatched historical completed agents, matches CLI pr
   assert.deepEqual(linesA, linesB);
   // Only the 3 live running agents appear on one compact line; all 4 historical completed agents are hidden.
   assert.deepEqual(linesA, [
-    "Agents (3): ◐ Code Auditor · 4 Neon High (15s·12k) │ ◐ Researcher · 3.5 Flash Lite (10s·8k) │ ◐ Check Cache Layer · 4 Neon High"
+    "Agents (3): ◐ Code Auditor · 4 Neon High │ ◐ Researcher · 3.5 Flash Lite │ ◐ Check Cache Layer · 4 Neon High"
   ]);
 });
 
@@ -745,7 +748,8 @@ test("compact agent line extracts swarm worker names, prioritizes model+effort, 
       now: new Date("2026-12-06T07:05:00Z")
     }
   ));
-  assert.ok(effortOut.includes("Agents (1): ◐ prep-fixer · 4 Neon Med (5m)"), effortOut);
+  assert.ok(effortOut.includes("Agents (1): ◐ prep-fixer · 4 Neon Med"), effortOut);
+  assert.ok(!effortOut.includes("(5m)"), effortOut);
 
   // Narrow terminal wraps to at most 2 lines and shows +N more when overflowed.
   const narrow = strip(render(
