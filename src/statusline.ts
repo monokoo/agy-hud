@@ -135,6 +135,7 @@ export function formatCost(usd: number): string {
 }
 
 const titleColumns = 24;
+const adaptiveWideMinWidth = 100;
 
 function renderTitle(raw: unknown, config: Config, maxColsOverride?: number): string {
   if (!config.showTitle || typeof raw !== "string") return "";
@@ -147,6 +148,60 @@ function renderTitle(raw: unknown, config: Config, maxColsOverride?: number): st
   const limit = Math.max(2, maxCols - prefixLen);
   const clipped = visibleLen(text) > limit ? `${truncateColumns(text, Math.max(1, limit - 1))}…` : text;
   return colorize(prefix + clipped, highPriority ? colorTitleHighlight : colorMuted, config.color);
+}
+
+function renderTopRightTitleRule(rawTitle: string, config: Config, width: number): string {
+  const maxTitleCols = Math.min(config.titleMaxColumns, Math.max(12, width - 6));
+  const titlePart = renderTitle(rawTitle, config, maxTitleCols);
+  if (titlePart === "") return "";
+  const titleWidth = visibleLen(titlePart);
+  const rightRule = colorize(" ─", colorMuted, config.color);
+  const leftRuleCols = width - titleWidth - 3;
+  if (leftRuleCols <= 0) {
+    return fit(titlePart, width);
+  }
+  const leftRule = colorize("─".repeat(leftRuleCols), colorMuted, config.color);
+  return `${leftRule} ${titlePart}${rightRule}`;
+}
+
+function applyAdaptiveTitle(lines: string[], rawTitle: unknown, config: Config, width: number): string[] {
+  if (!config.showTitle || typeof rawTitle !== "string") return lines;
+  const clean = sanitizeTitleText(rawTitle);
+  if (clean === "") return lines;
+
+  // Narrow / phone screens: compact top left-aligned line using full width without decorative rules.
+  if (width < adaptiveWideMinWidth) {
+    const compact = renderTitle(clean, config, width);
+    return compact !== "" ? [compact, ...lines] : lines;
+  }
+
+  // Wide screens: right-align on line 1 when space allows (zero extra height); otherwise promote
+  // to a dedicated top right-aligned rule line.
+  const naturalTitle = renderTitle(clean, config);
+  const naturalWidth = visibleLen(naturalTitle);
+  if (naturalWidth === 0) return lines;
+
+  if (lines.length > 0) {
+    const line0Width = visibleLen(lines[0]);
+    const free = width - line0Width;
+    if (free >= naturalWidth + 2) {
+      const next = lines.slice();
+      next[0] = `${lines[0]}${" ".repeat(free - naturalWidth)}${naturalTitle}`;
+      return next;
+    }
+    if (free >= 16) {
+      const fitted = renderTitle(clean, config, free - 2);
+      const fittedWidth = visibleLen(fitted);
+      if (fittedWidth > 0 && free >= fittedWidth + 2) {
+        const next = lines.slice();
+        next[0] = `${lines[0]}${" ".repeat(free - fittedWidth)}${fitted}`;
+        return next;
+      }
+    }
+  }
+
+  const ruleLine = renderTopRightTitleRule(clean, config, width);
+  return ruleLine !== "" ? [ruleLine, ...lines] : lines;
 }
 
 function fitTitleWithParts(
@@ -261,11 +316,12 @@ function renderMultiline(
     const bgSeg = config.showAgents && typeof payload.task_count === "number" && payload.task_count > 0
       ? colorize(`⚙ ${payload.task_count} bg`, colorMuted, config.color)
       : "";
+    const adaptiveTitle = config.showTitle && config.titlePosition === "adaptive";
     const flowSegments = [
       modelPart,
       cwdPart,
       gitPart,
-      titleText,
+      adaptiveTitle ? "" : titleText,
       stateText,
       confirmSeg,
       costText,
@@ -279,6 +335,9 @@ function renderMultiline(
       bgSeg
     ].filter(Boolean);
     lines = packFlowLines(flowSegments, width);
+    if (adaptiveTitle) {
+      lines = applyAdaptiveTitle(lines, rawTitle, config, width);
+    }
   } else {
     let line1 = joinHeader(...line1Parts, titleText, stateText, costText);
     if (config.titlePriority === "high" && titleText !== "") {

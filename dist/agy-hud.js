@@ -188,6 +188,7 @@ function defaultConfig() {
     titleSource: "title",
     titleMaxColumns: 24,
     titlePriority: "low",
+    titlePosition: "adaptive",
     showMode: true,
     showIcons: true,
     showTokens: false,
@@ -250,6 +251,9 @@ function merge(base, patch) {
   }
   if (patch.title_priority === "low" || patch.title_priority === "high") {
     base.titlePriority = patch.title_priority;
+  }
+  if (patch.title_position === "adaptive" || patch.title_position === "inline") {
+    base.titlePosition = patch.title_position;
   }
   if (typeof patch.show_mode === "boolean") base.showMode = patch.show_mode;
   if (typeof patch.show_icons === "boolean") base.showIcons = patch.show_icons;
@@ -2508,6 +2512,7 @@ function formatCost(usd) {
   return "<$0.001";
 }
 var titleColumns = 24;
+var adaptiveWideMinWidth = 100;
 function renderTitle(raw, config, maxColsOverride) {
   if (!config.showTitle || typeof raw !== "string") return "";
   const text = sanitizeTitleText(raw);
@@ -2519,6 +2524,51 @@ function renderTitle(raw, config, maxColsOverride) {
   const limit = Math.max(2, maxCols - prefixLen);
   const clipped = visibleLen(text) > limit ? `${truncateColumns(text, Math.max(1, limit - 1))}\u2026` : text;
   return colorize(prefix + clipped, highPriority ? colorTitleHighlight : colorMuted, config.color);
+}
+function renderTopRightTitleRule(rawTitle, config, width) {
+  const maxTitleCols = Math.min(config.titleMaxColumns, Math.max(12, width - 6));
+  const titlePart = renderTitle(rawTitle, config, maxTitleCols);
+  if (titlePart === "") return "";
+  const titleWidth = visibleLen(titlePart);
+  const rightRule = colorize(" \u2500", colorMuted, config.color);
+  const leftRuleCols = width - titleWidth - 3;
+  if (leftRuleCols <= 0) {
+    return fit(titlePart, width);
+  }
+  const leftRule = colorize("\u2500".repeat(leftRuleCols), colorMuted, config.color);
+  return `${leftRule} ${titlePart}${rightRule}`;
+}
+function applyAdaptiveTitle(lines, rawTitle, config, width) {
+  if (!config.showTitle || typeof rawTitle !== "string") return lines;
+  const clean = sanitizeTitleText(rawTitle);
+  if (clean === "") return lines;
+  if (width < adaptiveWideMinWidth) {
+    const compact = renderTitle(clean, config, width);
+    return compact !== "" ? [compact, ...lines] : lines;
+  }
+  const naturalTitle = renderTitle(clean, config);
+  const naturalWidth = visibleLen(naturalTitle);
+  if (naturalWidth === 0) return lines;
+  if (lines.length > 0) {
+    const line0Width = visibleLen(lines[0]);
+    const free = width - line0Width;
+    if (free >= naturalWidth + 2) {
+      const next = lines.slice();
+      next[0] = `${lines[0]}${" ".repeat(free - naturalWidth)}${naturalTitle}`;
+      return next;
+    }
+    if (free >= 16) {
+      const fitted = renderTitle(clean, config, free - 2);
+      const fittedWidth = visibleLen(fitted);
+      if (fittedWidth > 0 && free >= fittedWidth + 2) {
+        const next = lines.slice();
+        next[0] = `${lines[0]}${" ".repeat(free - fittedWidth)}${fitted}`;
+        return next;
+      }
+    }
+  }
+  const ruleLine = renderTopRightTitleRule(clean, config, width);
+  return ruleLine !== "" ? [ruleLine, ...lines] : lines;
 }
 function fitTitleWithParts(baseParts, rawTitle, config, width, trailingParts, minCols) {
   const natural = visibleLen(renderTitle(rawTitle, config));
@@ -2599,11 +2649,12 @@ function renderMultiline(payload, config, width, modelSegment, ctxPct, quota, br
     const envSeg = renderEnvSegment(workspaceEnv, config);
     const confirmSeg = config.showAgents && payload.tool_confirmation_pending === true ? colorize("\u26A0 Confirm", colorYellow, config.color) : "";
     const bgSeg = config.showAgents && typeof payload.task_count === "number" && payload.task_count > 0 ? colorize(`\u2699 ${payload.task_count} bg`, colorMuted, config.color) : "";
+    const adaptiveTitle = config.showTitle && config.titlePosition === "adaptive";
     const flowSegments = [
       modelPart,
       cwdPart,
       gitPart,
-      titleText,
+      adaptiveTitle ? "" : titleText,
       stateText,
       confirmSeg,
       costText,
@@ -2617,6 +2668,9 @@ function renderMultiline(payload, config, width, modelSegment, ctxPct, quota, br
       bgSeg
     ].filter(Boolean);
     lines = packFlowLines(flowSegments, width);
+    if (adaptiveTitle) {
+      lines = applyAdaptiveTitle(lines, rawTitle, config, width);
+    }
   } else {
     let line1 = joinHeader(...line1Parts, titleText, stateText, costText);
     if (config.titlePriority === "high" && titleText !== "") {

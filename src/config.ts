@@ -2,6 +2,7 @@ import fs from "node:fs";
 
 export type TitleSource = "title" | "auto" | "first_prompt" | "both";
 export type TitlePriority = "low" | "high";
+export type TitlePosition = "adaptive" | "inline";
 export type ToolsScope = "turn" | "session";
 export type UsageStyle = "compact" | "bar";
 
@@ -20,6 +21,7 @@ export interface Config {
   titleSource: TitleSource;
   titleMaxColumns: number;
   titlePriority: TitlePriority;
+  titlePosition: TitlePosition;
   showMode: boolean;
   showIcons: boolean;
   showTokens: boolean;
@@ -56,6 +58,7 @@ export function defaultConfig(): Config {
     titleSource: "title",
     titleMaxColumns: 24,
     titlePriority: "low",
+    titlePosition: "adaptive",
     showMode: true,
     showIcons: true,
     showTokens: false,
@@ -133,6 +136,9 @@ function merge(base: Config, patch: Record<string, unknown>): Config {
   }
   if (patch.title_priority === "low" || patch.title_priority === "high") {
     base.titlePriority = patch.title_priority;
+  }
+  if (patch.title_position === "adaptive" || patch.title_position === "inline") {
+    base.titlePosition = patch.title_position;
   }
   if (typeof patch.show_mode === "boolean") base.showMode = patch.show_mode;
   if (typeof patch.show_icons === "boolean") base.showIcons = patch.show_icons;

@@ -82,10 +82,14 @@ test("load uses first existing path", () => {
 
 test("show_title is off by default and honored from config JSON", () => {
   assert.equal(defaultConfig().showTitle, false);
+  assert.equal(defaultConfig().titlePosition, "adaptive");
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-hud-"));
   const configPath = path.join(dir, "config.json");
-  fs.writeFileSync(configPath, JSON.stringify({ show_title: true }));
-  assert.equal(loadFromPaths([configPath]).showTitle, true);
+  fs.writeFileSync(configPath, JSON.stringify({ show_title: true, title_position: "inline" }));
+  const loaded = loadFromPaths([configPath]);
+  assert.equal(loaded.showTitle, true);
+  assert.equal(loaded.titlePosition, "inline");
+  assert.equal(parseConfig(JSON.stringify({ title_position: "bogus" })).titlePosition, "adaptive");
 });
 
 test("show_mode is on by default and honored from config JSON", () => {

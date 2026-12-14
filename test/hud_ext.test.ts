@@ -945,3 +945,67 @@ test("flowHeader packs Skills and MCPs onto one line when wide, wraps when narro
     assert.ok(visibleLen(l) <= 52, `narrow line exceeded (${visibleLen(l)}): ${l}`);
   }
 });
+
+test("adaptive title right-aligns on wide screens, promotes to top rule when line 1 is full, and compact left-aligns on phone widths", () => {
+  const title = "锁拆分及计划按case拆分";
+  const cfg = {
+    ...defaultConfig(),
+    color: false,
+    showIcons: false,
+    flowHeader: true,
+    showTitle: true,
+    titlePosition: "adaptive" as const,
+    titleMaxColumns: 32,
+    showCost: false,
+    showEnv: false
+  };
+
+  // 1. Wide screen with room on line 1: right-aligned on line 1, no extra row.
+  const wide = strip(render(basePayload({ terminal_width: 140, conversation_title: title }), {
+    config: cfg,
+    gitBranch: "main"
+  }));
+  const wideLines = wide.split("\n");
+  assert.equal(wideLines.length, 1, wide);
+  assert.equal(visibleLen(wideLines[0]), 140, wideLines[0]);
+  assert.ok(wideLines[0].endsWith(title), wideLines[0]);
+  assert.ok(wideLines[0].includes("  " + title), wideLines[0]);
+
+  // 2. Wide screen where line 1 is already packed: promotes to top right-aligned rule line.
+  const crowded = strip(render(basePayload({
+    terminal_width: 104,
+    conversation_title: title,
+    quota: {
+      "gemini-5h": { remaining_fraction: 0.75, reset_in_seconds: 5400 },
+      "gemini-weekly": { remaining_fraction: 0.8, reset_in_seconds: 432000 }
+    }
+  }), {
+    config: { ...cfg, showEnv: true },
+    gitBranch: "fix/very-long-branch-name-for-packing",
+    workspaceEnv: { ruleFiles: 2, ruleLabel: "rules", mcpCount: 5, mcpNames: [], hookCount: 1 }
+  }));
+  const crowdedLines = crowded.split("\n");
+  assert.equal(visibleLen(crowdedLines[0]), 104, crowdedLines[0]);
+  assert.ok(crowdedLines[0].startsWith("─"), crowdedLines[0]);
+  assert.ok(crowdedLines[0].endsWith(` ${title} ─`), crowdedLines[0]);
+
+  // 3. Phone narrow width (44 cols): compact top left-aligned without rule padding, using full width.
+  const phoneTitle = "优化手机端状态栏标题排版与截断";
+  const phone = strip(render(basePayload({ terminal_width: 44, conversation_title: phoneTitle }), {
+    config: { ...cfg, titleMaxColumns: 24 },
+    gitBranch: "main"
+  }));
+  const phoneLines = phone.split("\n");
+  assert.equal(phoneLines[0], phoneTitle);
+  assert.ok(!phoneLines[0].includes("─"), phoneLines[0]);
+  for (const l of phoneLines) {
+    assert.ok(visibleLen(l) <= 44, `phone line exceeded (${visibleLen(l)}): ${l}`);
+  }
+
+  // 4. Inline mode keeps title embedded inside flowHeader segments.
+  const inline = strip(render(basePayload({ terminal_width: 140, conversation_title: title }), {
+    config: { ...cfg, titlePosition: "inline" as const },
+    gitBranch: "main"
+  }));
+  assert.ok(inline.includes(` │ ${title} │ `), inline);
+});

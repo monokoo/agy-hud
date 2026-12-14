@@ -975,11 +975,7 @@ echo "$@" >> "${markerPath}"
 
     assert.equal(code, 0);
 
-    for (let i = 0; i < 20 && !fs.existsSync(markerPath); i += 1) {
-      await new Promise(resolve => setTimeout(resolve, 25));
-    }
-
-    assert.equal(fs.existsSync(markerPath), true);
+    assert.equal(await waitForSpawn(markerPath), true);
   } finally {
     process.argv[0] = oldArgv0;
     if (oldCacheEnv === undefined) delete process.env.AGY_HUD_QUOTA_CACHE;
@@ -1034,11 +1030,7 @@ echo "$@" >> "${markerPath}"
 
     assert.equal(code, 0);
 
-    for (let i = 0; i < 20 && !fs.existsSync(markerPath); i += 1) {
-      await new Promise(resolve => setTimeout(resolve, 25));
-    }
-
-    assert.equal(fs.existsSync(markerPath), true);
+    assert.equal(await waitForSpawn(markerPath), true);
   } finally {
     process.argv[0] = oldArgv0;
     if (oldCacheEnv === undefined) delete process.env.AGY_HUD_QUOTA_CACHE;
