@@ -588,15 +588,17 @@ function renderToolsLines(activity: ActivitySnapshot | null, config: Config, wid
   const maxRunning = 2;
   const targetCap = Math.max(8, Math.min(28, Math.floor(width * 0.4)));
   const maxToolNameCols = 26;
+  // Completed tools stay anchored on the left in first-seen order; running tools append at the end
+  // so starting or finishing a tool never shifts the rest of the line horizontally.
+  for (const done of activity.completedTools.slice(-config.toolsMaxItems)) {
+    items.push(`${colorize("✓", colorGreen, c)} ${colorize(`${clipText(done.name, maxToolNameCols)} ×${done.count}`, colorMuted, c)}`);
+  }
   for (const tool of running.slice(0, maxRunning)) {
     const target = tool.target ? colorize(`: ${clipText(tool.target, targetCap)}`, colorMuted, c) : "";
     items.push(`${colorize("◐", colorYellow, c)} ${colorize(clipText(tool.name, maxToolNameCols), colorCyan, c)}${target}`);
   }
   if (running.length > maxRunning) {
     items.push(colorize(`+${running.length - maxRunning} running`, colorYellow, c));
-  }
-  for (const done of activity.completedTools.slice(0, config.toolsMaxItems)) {
-    items.push(`${colorize("✓", colorGreen, c)} ${colorize(`${clipText(done.name, maxToolNameCols)} ×${done.count}`, colorMuted, c)}`);
   }
   if (items.length === 0) return [];
 
@@ -622,6 +624,8 @@ function renderToolsLines(activity: ActivitySnapshot | null, config: Config, wid
   return lines;
 }
 
+const namedListMaxVisible = 4;
+
 function renderNamedListLine(
   label: string,
   names: readonly string[],
@@ -636,8 +640,26 @@ function renderNamedListLine(
   if (avail <= 2) {
     return fit(`${colorize("✓", colorGreen, c)} ${colorize(`${label} (${names.length})`, colorMuted, c)}`, width);
   }
-  const joined = names.join(", ");
-  return `${prefix}${colorize(clipText(joined, avail), colorCyan, c)}`;
+  const initialCount = Math.min(names.length, namedListMaxVisible);
+  for (let count = initialCount; count >= 1; count -= 1) {
+    // Keep first-seen order without reshuffling on repeats; when exceeding the cap, slide to the latest items.
+    const shown = names.slice(-count).join(", ");
+    const remaining = names.length - count;
+    const morePlain = remaining > 0 ? `, +${remaining} more` : "";
+    if (visibleLen(shown) + visibleLen(morePlain) <= avail) {
+      const moreColored = remaining > 0 ? colorize(morePlain, colorMuted, c) : "";
+      return `${prefix}${colorize(shown, colorCyan, c)}${moreColored}`;
+    }
+  }
+  const latestName = names[names.length - 1];
+  const remaining = names.length - 1;
+  const morePlain = remaining > 0 ? `, +${remaining} more` : "";
+  const moreWidth = visibleLen(morePlain);
+  if (remaining > 0 && avail > moreWidth + 2) {
+    const clippedLatest = clipText(latestName, avail - moreWidth);
+    return `${prefix}${colorize(clippedLatest, colorCyan, c)}${colorize(morePlain, colorMuted, c)}`;
+  }
+  return `${prefix}${colorize(clipText(latestName, avail), colorCyan, c)}`;
 }
 
 const subagentModelAliases = new Map<string, string>([

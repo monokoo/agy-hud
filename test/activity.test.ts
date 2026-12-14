@@ -52,8 +52,8 @@ test("parseTranscriptActivity detects running tools, completed counts, skills, m
   ]);
   assert.deepEqual(active.completedTools, [
     { name: "Read", count: 2 },
-    { name: "Bash", count: 1 },
-    { name: "memory:search_nodes", count: 1 }
+    { name: "memory:search_nodes", count: 1 },
+    { name: "Bash", count: 1 }
   ]);
   assert.deepEqual(active.skills, ["commit"]);
   assert.deepEqual(active.mcps, ["memory"]);
@@ -73,9 +73,9 @@ test("parseTranscriptActivity detects running tools, completed counts, skills, m
   assert.deepEqual(idle.runningTools, []);
   assert.deepEqual(idle.completedTools, [
     { name: "Read", count: 2 },
-    { name: "Edit", count: 1 },
+    { name: "memory:search_nodes", count: 1 },
     { name: "Bash", count: 1 },
-    { name: "memory:search_nodes", count: 1 }
+    { name: "Edit", count: 1 }
   ]);
 });
 
@@ -118,9 +118,9 @@ test("parseTranscriptActivity resets tool counts per turn by default and clears 
 
   const perSession = parseTranscriptActivity(transcript, { agentState: "idle", toolsScope: "session" });
   assert.deepEqual(perSession.completedTools, [
-    { name: "Edit", count: 1 },
+    { name: "Read", count: 1 },
     { name: "Bash", count: 1 },
-    { name: "Read", count: 1 }
+    { name: "Edit", count: 1 }
   ]);
 });
 
@@ -392,6 +392,7 @@ test("parseTranscriptActivity detects lazy call_mcp_tool/resources, friendly swa
   ].join("\n");
 
   const snap = parseTranscriptActivity(transcript, { agentState: "tool_use" });
+  // Stable first-seen order without reshuffling on repeat calls.
   assert.deepEqual(snap.mcps, ["codegraph", "gitnexus", "docs"]);
   const toolNames = new Map(snap.completedTools.map(t => [t.name, t.count]));
   assert.equal(toolNames.get("codegraph:impact"), 1);
@@ -715,4 +716,43 @@ test("parseTranscriptActivity decodes CLI-truncated JSON string briefs cleanly",
   assert.ok(!prompt.includes("<truncated"), prompt);
   assert.ok(!prompt.includes("\\n"), prompt);
   assert.ok(!prompt.includes("\uFFFD"), prompt);
+});
+
+test("parseTranscriptActivity keeps stable first-seen order for tools/skills/mcps and resets them on CHECKPOINT compaction", () => {
+  const transcript = [
+    line({ step_index: 0, type: "USER_INPUT", content: "<USER_REQUEST>before compact</USER_REQUEST>" }),
+    line({
+      step_index: 1,
+      type: "PLANNER_RESPONSE",
+      tool_calls: [
+        { name: "read_file", args: { Path: '"/Users/me/.gemini/skills/old-skill/SKILL.md"' } },
+        { name: "call_mcp_tool", args: { ServerName: '"old-mcp"', ToolName: '"ping"', Arguments: "{}" } }
+      ]
+    }),
+    line({ step_index: 2, type: "GENERIC", content: "ok" }),
+    line({ step_index: 3, type: "GENERIC", content: "ok" }),
+    line({ step_index: 4, type: "CHECKPOINT", content: "# Resuming from a compaction" }),
+    line({
+      step_index: 5,
+      type: "PLANNER_RESPONSE",
+      tool_calls: [
+        { name: "read_file", args: { Path: '"/Users/me/.gemini/skills/skill-a/SKILL.md"' } },
+        { name: "read_file", args: { Path: '"/Users/me/.gemini/skills/skill-b/SKILL.md"' } },
+        { name: "read_file", args: { Path: '"/Users/me/.gemini/skills/skill-a/SKILL.md"' } },
+        { name: "call_mcp_tool", args: { ServerName: '"mcp-1"', ToolName: '"a"', Arguments: "{}" } },
+        { name: "call_mcp_tool", args: { ServerName: '"mcp-2"', ToolName: '"b"', Arguments: "{}" } },
+        { name: "call_mcp_tool", args: { ServerName: '"mcp-1"', ToolName: '"c"', Arguments: "{}" } }
+      ]
+    })
+  ].join("\n");
+
+  const snap = parseTranscriptActivity(transcript, { agentState: "idle" });
+  assert.deepEqual(snap.skills, ["skill-a", "skill-b"]);
+  assert.deepEqual(snap.mcps, ["mcp-1", "mcp-2"]);
+  assert.deepEqual(snap.completedTools, [
+    { name: "Read", count: 3 },
+    { name: "mcp-1:a", count: 1 },
+    { name: "mcp-2:b", count: 1 },
+    { name: "mcp-1:c", count: 1 }
+  ]);
 });

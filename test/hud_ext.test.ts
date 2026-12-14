@@ -204,10 +204,10 @@ test("wraps tools onto a second line on narrow terminals and omits empty optiona
     }
   }));
   const lines = out.split("\n");
-  // line1 + line2 + 2 wrapped tool lines; no env/skills/mcps/progress lines
+  // line1 + line2 + 2 wrapped tool lines (completed anchored left, running appended at end)
   assert.equal(lines.length, 4, out);
-  assert.match(lines[2], /◐ Bash: wt-master-check/);
-  assert.match(lines[3], /✓ Write ×1/);
+  assert.match(lines[2], /✓ Bash ×18 │ ✓ Write ×1/);
+  assert.match(lines[3], /◐ Bash: wt-master-check/);
 });
 
 test("flow_header packs header, context, usage, cache/speed, and env into one line on wide screens and wraps on narrow screens", () => {
@@ -1071,4 +1071,47 @@ test("mergeSubagents matches full live payload role against CLI-truncated transc
   const agentLine = out.split("\n").find(l => l.startsWith("Agents (1): ")) ?? "";
   assert.equal(agentLine, "Agents (1): ◐ fix-108413-dbg-author · 4 Neon High", out);
   assert.ok(!agentLine.includes("隔离工作区约束"), agentLine);
+});
+
+test("Skills and MCPs cap at 4 latest items with +N more and shrink cleanly on narrow widths", () => {
+  const cfg = { ...defaultConfig(), color: false, flowHeader: true, showSkills: true, showMcps: true };
+  const activity = {
+    runningTools: [{ name: "Bash", rawName: "run_command", target: "npm test" }],
+    completedTools: [
+      { name: "Read", count: 2 },
+      { name: "Edit", count: 2 }
+    ],
+    skills: ["dw-odin", "lark-doc", "rex", "ep-incident-triage", "swarm_pane", "lark-im"],
+    mcps: ["mcpproxy", "codegraph", "dewu-devtools", "gitnexus", "context-mode"],
+    steps: null,
+    subagents: []
+  };
+
+  const wide = strip(render(basePayload({ terminal_width: 160 }), { config: cfg, activity }));
+  const wideLines = wide.split("\n");
+  // Completed tools stay on the left in first-seen order; running tool appends at the end.
+  assert.ok(
+    wideLines.some(l => l === "✓ Read ×2 │ ✓ Edit ×2 │ ◐ Bash: npm test"),
+    wide
+  );
+  // Over 4 items: slides to latest 4 in stable first-seen order + "+N more".
+  assert.ok(
+    wideLines.some(l => l.includes("✓ Skills (6): rex, ep-incident-triage, swarm_pane, lark-im, +2 more")),
+    wide
+  );
+  assert.ok(
+    wideLines.some(l => l.includes("✓ MCPs (5): codegraph, dewu-devtools, gitnexus, context-mode, +1 more")),
+    wide
+  );
+  // Compact capped lists fit on one combined line on wide screens.
+  assert.ok(
+    wideLines.some(l => l.includes("✓ Skills (6):") && l.includes("✓ MCPs (5):")),
+    wide
+  );
+
+  const narrow = strip(render(basePayload({ terminal_width: 48 }), { config: cfg, activity }));
+  const narrowLines = narrow.split("\n");
+  const skillLine = narrowLines.find(l => l.startsWith("✓ Skills (6): ")) ?? "";
+  assert.ok(skillLine.includes("+") && skillLine.endsWith(" more"), skillLine);
+  assert.ok(visibleLen(skillLine) <= 48, `skillLine exceeded (${visibleLen(skillLine)}): ${skillLine}`);
 });

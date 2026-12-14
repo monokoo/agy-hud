@@ -1701,9 +1701,9 @@ function defaultPrefixCacheDir(homedir = import_node_os3.default.homedir()) {
 function loadPrefixCache(cachePath) {
   try {
     const parsed = JSON.parse(import_node_fs7.default.readFileSync(cachePath, "utf8"));
-    if (parsed && parsed.v === 1 && typeof parsed.offset === "number" && Number.isFinite(parsed.offset) && parsed.offset >= 0 && Array.isArray(parsed.skills) && Array.isArray(parsed.mcps) && parsed.subagentsByRole && typeof parsed.subagentsByRole === "object") {
+    if (parsed && parsed.v === 2 && typeof parsed.offset === "number" && Number.isFinite(parsed.offset) && parsed.offset >= 0 && Array.isArray(parsed.skills) && Array.isArray(parsed.mcps) && parsed.subagentsByRole && typeof parsed.subagentsByRole === "object") {
       return {
-        v: 1,
+        v: 2,
         offset: Math.trunc(parsed.offset),
         skills: parsed.skills.filter((s) => typeof s === "string"),
         mcps: parsed.mcps.filter((s) => typeof s === "string"),
@@ -1727,11 +1727,17 @@ var prefixNeedles = [
   Buffer.from("SKILL.md"),
   Buffer.from("conversation_id"),
   Buffer.from("mcp_"),
-  Buffer.from("_resource")
+  Buffer.from("_resource"),
+  Buffer.from('"CHECKPOINT"')
 ];
 function extractPrefixLineMetadata(line, knownServers, skillSet, mcpSet, subagentsByRole) {
   if (line.length < 10) return;
   const head = line.slice(0, 260);
+  if (/"type"\s*:\s*"CHECKPOINT"/.test(head)) {
+    skillSet.clear();
+    mcpSet.clear();
+    return;
+  }
   if (/"type"\s*:\s*"PLANNER_RESPONSE"/.test(head)) {
     if (!line.includes('"tool_calls"')) return;
     let entry;
@@ -1813,27 +1819,31 @@ function readPrefixIndex(transcriptPath, conversationId, prefixEnd, knownServers
           }
         }
         const slice = effectiveEnd === bytesRead ? view : view.subarray(0, effectiveEnd);
-        const seenLineStarts = /* @__PURE__ */ new Set();
+        const matchedLines = /* @__PURE__ */ new Map();
         for (const needle of prefixNeedles) {
           let hit = slice.indexOf(needle);
           while (hit >= 0) {
             const lineStart = slice.lastIndexOf(10, hit) + 1;
-            if (!seenLineStarts.has(lineStart)) {
-              seenLineStarts.add(lineStart);
+            if (!matchedLines.has(lineStart)) {
               const nextNl = slice.indexOf(10, hit);
               const lineEnd = nextNl >= 0 ? nextNl : slice.length;
               if (lineEnd > lineStart && lineEnd - lineStart < 256 * 1024) {
-                extractPrefixLineMetadata(
-                  slice.toString("utf8", lineStart, lineEnd),
-                  knownServers,
-                  skillSet,
-                  mcpSet,
-                  subagentsByRole
-                );
+                matchedLines.set(lineStart, lineEnd);
               }
             }
             hit = slice.indexOf(needle, hit + needle.length);
           }
+        }
+        const orderedStarts = [...matchedLines.keys()].sort((a, b) => a - b);
+        for (const lineStart of orderedStarts) {
+          const lineEnd = matchedLines.get(lineStart);
+          extractPrefixLineMetadata(
+            slice.toString("utf8", lineStart, lineEnd),
+            knownServers,
+            skillSet,
+            mcpSet,
+            subagentsByRole
+          );
         }
         pos += effectiveEnd;
       }
@@ -1848,7 +1858,7 @@ function readPrefixIndex(transcriptPath, conversationId, prefixEnd, knownServers
     }
   }
   const nextIndex = {
-    v: 1,
+    v: 2,
     offset: prefixEnd,
     skills: [...skillSet],
     mcps: [...mcpSet],
@@ -1960,11 +1970,11 @@ function parseTranscriptActivityInternal(text, opts = {}) {
   const skillSet = /* @__PURE__ */ new Set();
   const mcpSet = /* @__PURE__ */ new Set();
   let latestSteps = null;
-  let order = 0;
   let turnIndex = 0;
   const trackedSubagents = [];
   const subagentById = /* @__PURE__ */ new Map();
   let latestTruncatedStatus = null;
+  let sawCheckpoint = false;
   const resetFinishedSteps = () => {
     if (latestSteps !== null && latestSteps.done >= latestSteps.total) {
       latestSteps = null;
@@ -1988,9 +1998,7 @@ function parseTranscriptActivityInternal(text, opts = {}) {
     const rawName = typeof tc.name === "string" ? tc.name.replace(/^default_api:/, "") : "";
     if (!rawName || rawName === "update_steps") return;
     const label = displayToolName(rawName, knownServers, tc.args);
-    order += 1;
-    const prev = counts.get(label);
-    counts.set(label, { count: (prev?.count ?? 0) + 1, lastOrder: order });
+    counts.set(label, (counts.get(label) ?? 0) + 1);
   };
   const inspectMetadata = (tc, createdAtMs) => {
     const rawName = typeof tc.name === "string" ? tc.name.replace(/^default_api:/, "") : "";
@@ -2268,6 +2276,16 @@ function parseTranscriptActivityInternal(text, opts = {}) {
       }
       continue;
     }
+    if (/"type"\s*:\s*"CHECKPOINT"/.test(head)) {
+      flushPendingAsCompleted();
+      if (toolsScope === "turn") {
+        counts.clear();
+      }
+      skillSet.clear();
+      mcpSet.clear();
+      sawCheckpoint = true;
+      continue;
+    }
     if (/"type"\s*:\s*"USER_INPUT"/.test(head)) {
       flushPendingAsCompleted();
       turnIndex += 1;
@@ -2322,7 +2340,7 @@ function parseTranscriptActivityInternal(text, opts = {}) {
       });
     }
   }
-  const completedTools = [...counts.entries()].sort((a, b) => b[1].count - a[1].count || b[1].lastOrder - a[1].lastOrder).map(([name, info]) => ({ name, count: info.count }));
+  const completedTools = [...counts.entries()].map(([name, count]) => ({ name, count }));
   const snapshot = {
     runningTools,
     completedTools,
@@ -2331,7 +2349,7 @@ function parseTranscriptActivityInternal(text, opts = {}) {
     steps: latestSteps,
     subagents: selectTopSubagents(trackedSubagents, turnIndex)
   };
-  return { snapshot, trackedSubagents, subagentById, turnIndex, latestTruncatedStatus };
+  return { snapshot, trackedSubagents, subagentById, turnIndex, latestTruncatedStatus, sawCheckpoint };
 }
 function applyTruncatedSwarmStatusFile(truncated, conversationId, homedir, brainDir, turnIndex, trackedSubagents, subagentById) {
   const base = brainDir || (homedir ? import_node_path5.default.join(homedir, ".gemini", "antigravity-cli", "brain") : "");
@@ -2381,7 +2399,9 @@ function collectActivity(conversationId, opts = {}) {
       snapshot.subagents = selectTopSubagents(parsed.trackedSubagents, parsed.turnIndex);
     }
   }
-  if (tail.tailAlignedOffset > 0) {
+  const needsPrefixSkillsOrMcps = !parsed.sawCheckpoint;
+  const needsPrefixSubagentInfo = snapshot.subagents.some((s) => !s.id || !s.model || s.startedAtMs === void 0);
+  if (tail.tailAlignedOffset > 0 && (needsPrefixSkillsOrMcps || needsPrefixSubagentInfo)) {
     const prefix = readPrefixIndex(
       transcriptPath,
       conversationId,
@@ -2391,10 +2411,10 @@ function collectActivity(conversationId, opts = {}) {
       opts.prefixCacheDir
     );
     if (prefix) {
-      if (prefix.skills.length > 0) {
+      if (needsPrefixSkillsOrMcps && prefix.skills.length > 0) {
         snapshot.skills = [.../* @__PURE__ */ new Set([...prefix.skills, ...snapshot.skills])];
       }
-      if (prefix.mcps.length > 0) {
+      if (needsPrefixSkillsOrMcps && prefix.mcps.length > 0) {
         snapshot.mcps = [.../* @__PURE__ */ new Set([...prefix.mcps, ...snapshot.mcps])];
       }
       for (const sub of snapshot.subagents) {
@@ -2864,15 +2884,15 @@ function renderToolsLines(activity, config, width) {
   const maxRunning = 2;
   const targetCap = Math.max(8, Math.min(28, Math.floor(width * 0.4)));
   const maxToolNameCols = 26;
+  for (const done of activity.completedTools.slice(-config.toolsMaxItems)) {
+    items.push(`${colorize("\u2713", colorGreen, c)} ${colorize(`${clipText(done.name, maxToolNameCols)} \xD7${done.count}`, colorMuted, c)}`);
+  }
   for (const tool of running.slice(0, maxRunning)) {
     const target = tool.target ? colorize(`: ${clipText(tool.target, targetCap)}`, colorMuted, c) : "";
     items.push(`${colorize("\u25D0", colorYellow, c)} ${colorize(clipText(tool.name, maxToolNameCols), colorCyan, c)}${target}`);
   }
   if (running.length > maxRunning) {
     items.push(colorize(`+${running.length - maxRunning} running`, colorYellow, c));
-  }
-  for (const done of activity.completedTools.slice(0, config.toolsMaxItems)) {
-    items.push(`${colorize("\u2713", colorGreen, c)} ${colorize(`${clipText(done.name, maxToolNameCols)} \xD7${done.count}`, colorMuted, c)}`);
   }
   if (items.length === 0) return [];
   const sep = colorize(" \u2502 ", colorMuted, c);
@@ -2896,6 +2916,7 @@ function renderToolsLines(activity, config, width) {
   if (current !== "") lines.push(current);
   return lines;
 }
+var namedListMaxVisible = 4;
 function renderNamedListLine(label, names, enabled, config, width) {
   if (!enabled || names.length === 0) return "";
   const c = config.color;
@@ -2904,8 +2925,25 @@ function renderNamedListLine(label, names, enabled, config, width) {
   if (avail <= 2) {
     return fit(`${colorize("\u2713", colorGreen, c)} ${colorize(`${label} (${names.length})`, colorMuted, c)}`, width);
   }
-  const joined = names.join(", ");
-  return `${prefix}${colorize(clipText(joined, avail), colorCyan, c)}`;
+  const initialCount = Math.min(names.length, namedListMaxVisible);
+  for (let count = initialCount; count >= 1; count -= 1) {
+    const shown = names.slice(-count).join(", ");
+    const remaining2 = names.length - count;
+    const morePlain2 = remaining2 > 0 ? `, +${remaining2} more` : "";
+    if (visibleLen(shown) + visibleLen(morePlain2) <= avail) {
+      const moreColored = remaining2 > 0 ? colorize(morePlain2, colorMuted, c) : "";
+      return `${prefix}${colorize(shown, colorCyan, c)}${moreColored}`;
+    }
+  }
+  const latestName = names[names.length - 1];
+  const remaining = names.length - 1;
+  const morePlain = remaining > 0 ? `, +${remaining} more` : "";
+  const moreWidth = visibleLen(morePlain);
+  if (remaining > 0 && avail > moreWidth + 2) {
+    const clippedLatest = clipText(latestName, avail - moreWidth);
+    return `${prefix}${colorize(clippedLatest, colorCyan, c)}${colorize(morePlain, colorMuted, c)}`;
+  }
+  return `${prefix}${colorize(clipText(latestName, avail), colorCyan, c)}`;
 }
 var subagentModelAliases = /* @__PURE__ */ new Map([
   ["flash_lite", "Flash Lite"],

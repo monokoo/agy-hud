@@ -650,7 +650,7 @@ interface PrefixSubagentInfo {
 }
 
 interface PrefixIndex {
-  v: 1;
+  v: 2;
   offset: number;
   skills: string[];
   mcps: string[];
@@ -670,7 +670,7 @@ function loadPrefixCache(cachePath: string): PrefixIndex | null {
     const parsed = JSON.parse(fs.readFileSync(cachePath, "utf8")) as Partial<PrefixIndex>;
     if (
       parsed &&
-      parsed.v === 1 &&
+      parsed.v === 2 &&
       typeof parsed.offset === "number" &&
       Number.isFinite(parsed.offset) &&
       parsed.offset >= 0 &&
@@ -680,7 +680,7 @@ function loadPrefixCache(cachePath: string): PrefixIndex | null {
       typeof parsed.subagentsByRole === "object"
     ) {
       return {
-        v: 1,
+        v: 2,
         offset: Math.trunc(parsed.offset),
         skills: parsed.skills.filter((s): s is string => typeof s === "string"),
         mcps: parsed.mcps.filter((s): s is string => typeof s === "string"),
@@ -709,7 +709,8 @@ const prefixNeedles = [
   Buffer.from("SKILL.md"),
   Buffer.from("conversation_id"),
   Buffer.from("mcp_"),
-  Buffer.from("_resource")
+  Buffer.from("_resource"),
+  Buffer.from('"CHECKPOINT"')
 ];
 
 function extractPrefixLineMetadata(
@@ -721,6 +722,11 @@ function extractPrefixLineMetadata(
 ): void {
   if (line.length < 10) return;
   const head = line.slice(0, 260);
+  if (/"type"\s*:\s*"CHECKPOINT"/.test(head)) {
+    skillSet.clear();
+    mcpSet.clear();
+    return;
+  }
   if (/"type"\s*:\s*"PLANNER_RESPONSE"/.test(head)) {
     if (!line.includes('"tool_calls"')) return;
     let entry: { tool_calls?: unknown };
@@ -827,27 +833,32 @@ function readPrefixIndex(
           }
         }
         const slice = effectiveEnd === bytesRead ? view : view.subarray(0, effectiveEnd);
-        const seenLineStarts = new Set<number>();
+        const matchedLines = new Map<number, number>();
         for (const needle of prefixNeedles) {
           let hit = slice.indexOf(needle);
           while (hit >= 0) {
             const lineStart = slice.lastIndexOf(0x0a, hit) + 1;
-            if (!seenLineStarts.has(lineStart)) {
-              seenLineStarts.add(lineStart);
+            if (!matchedLines.has(lineStart)) {
               const nextNl = slice.indexOf(0x0a, hit);
               const lineEnd = nextNl >= 0 ? nextNl : slice.length;
               if (lineEnd > lineStart && lineEnd - lineStart < 256 * 1024) {
-                extractPrefixLineMetadata(
-                  slice.toString("utf8", lineStart, lineEnd),
-                  knownServers,
-                  skillSet,
-                  mcpSet,
-                  subagentsByRole
-                );
+                matchedLines.set(lineStart, lineEnd);
               }
             }
             hit = slice.indexOf(needle, hit + needle.length);
           }
+        }
+        // Process matched lines in chronological file order so CHECKPOINT resets and MRU ordering stay exact.
+        const orderedStarts = [...matchedLines.keys()].sort((a, b) => a - b);
+        for (const lineStart of orderedStarts) {
+          const lineEnd = matchedLines.get(lineStart)!;
+          extractPrefixLineMetadata(
+            slice.toString("utf8", lineStart, lineEnd),
+            knownServers,
+            skillSet,
+            mcpSet,
+            subagentsByRole
+          );
         }
         pos += effectiveEnd;
       }
@@ -865,7 +876,7 @@ function readPrefixIndex(
   }
 
   const nextIndex: PrefixIndex = {
-    v: 1,
+    v: 2,
     offset: prefixEnd,
     skills: [...skillSet],
     mcps: [...mcpSet],
@@ -1010,6 +1021,7 @@ interface InternalParseResult {
   subagentById: Map<string, TrackedSubagent>;
   turnIndex: number;
   latestTruncatedStatus: TruncatedStatusRef | null;
+  sawCheckpoint: boolean;
 }
 
 function parseTranscriptActivityInternal(
@@ -1018,15 +1030,15 @@ function parseTranscriptActivityInternal(
 ): InternalParseResult {
   const knownServers = opts.knownMcpServers ?? [];
   const toolsScope: ToolsScope = opts.toolsScope ?? "turn";
-  const counts = new Map<string, { count: number; lastOrder: number }>();
+  const counts = new Map<string, number>();
   const skillSet = new Set<string>();
   const mcpSet = new Set<string>();
   let latestSteps: StepsProgress | null = null;
-  let order = 0;
   let turnIndex = 0;
   const trackedSubagents: TrackedSubagent[] = [];
   const subagentById = new Map<string, TrackedSubagent>();
   let latestTruncatedStatus: TruncatedStatusRef | null = null;
+  let sawCheckpoint = false;
 
   const resetFinishedSteps = () => {
     if (latestSteps !== null && latestSteps.done >= latestSteps.total) {
@@ -1054,9 +1066,7 @@ function parseTranscriptActivityInternal(
     const rawName = typeof tc.name === "string" ? tc.name.replace(/^default_api:/, "") : "";
     if (!rawName || rawName === "update_steps") return;
     const label = displayToolName(rawName, knownServers, tc.args);
-    order += 1;
-    const prev = counts.get(label);
-    counts.set(label, { count: (prev?.count ?? 0) + 1, lastOrder: order });
+    counts.set(label, (counts.get(label) ?? 0) + 1);
   };
 
   const inspectMetadata = (
@@ -1380,6 +1390,16 @@ function parseTranscriptActivityInternal(
       }
       continue;
     }
+    if (/"type"\s*:\s*"CHECKPOINT"/.test(head)) {
+      flushPendingAsCompleted();
+      if (toolsScope === "turn") {
+        counts.clear();
+      }
+      skillSet.clear();
+      mcpSet.clear();
+      sawCheckpoint = true;
+      continue;
+    }
     if (/"type"\s*:\s*"USER_INPUT"/.test(head)) {
       flushPendingAsCompleted();
       turnIndex += 1;
@@ -1437,9 +1457,8 @@ function parseTranscriptActivityInternal(
     }
   }
 
-  const completedTools: ToolCount[] = [...counts.entries()]
-    .sort((a, b) => b[1].count - a[1].count || b[1].lastOrder - a[1].lastOrder)
-    .map(([name, info]) => ({ name, count: info.count }));
+  // Keep first-seen insertion order so completed tools append at the end instead of jumping left/right.
+  const completedTools: ToolCount[] = [...counts.entries()].map(([name, count]) => ({ name, count }));
 
   const snapshot: ActivitySnapshot = {
     runningTools,
@@ -1450,7 +1469,7 @@ function parseTranscriptActivityInternal(
     subagents: selectTopSubagents(trackedSubagents, turnIndex)
   };
 
-  return { snapshot, trackedSubagents, subagentById, turnIndex, latestTruncatedStatus };
+  return { snapshot, trackedSubagents, subagentById, turnIndex, latestTruncatedStatus, sawCheckpoint };
 }
 
 export function parseTranscriptActivity(
@@ -1523,7 +1542,9 @@ export function collectActivity(conversationId: unknown, opts: CollectActivityOp
     }
   }
 
-  if (tail.tailAlignedOffset > 0) {
+  const needsPrefixSkillsOrMcps = !parsed.sawCheckpoint;
+  const needsPrefixSubagentInfo = snapshot.subagents.some(s => !s.id || !s.model || s.startedAtMs === undefined);
+  if (tail.tailAlignedOffset > 0 && (needsPrefixSkillsOrMcps || needsPrefixSubagentInfo)) {
     const prefix = readPrefixIndex(
       transcriptPath,
       conversationId,
@@ -1533,10 +1554,10 @@ export function collectActivity(conversationId: unknown, opts: CollectActivityOp
       opts.prefixCacheDir
     );
     if (prefix) {
-      if (prefix.skills.length > 0) {
+      if (needsPrefixSkillsOrMcps && prefix.skills.length > 0) {
         snapshot.skills = [...new Set([...prefix.skills, ...snapshot.skills])];
       }
-      if (prefix.mcps.length > 0) {
+      if (needsPrefixSkillsOrMcps && prefix.mcps.length > 0) {
         snapshot.mcps = [...new Set([...prefix.mcps, ...snapshot.mcps])];
       }
       for (const sub of snapshot.subagents) {
