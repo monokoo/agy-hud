@@ -224,7 +224,8 @@ test("collectActivity enriches subagent title, model, duration, and token usage 
     assert.equal(sub.status, "completed");
     assert.equal(sub.model, "gemini-3.5-flash-lite");
     assert.equal(sub.title, "Package Version Reader");
-    assert.equal(sub.totalTokens, 5060 + 42 + 3452 + 2022 + 63);
+    // Latest turn context size (input + cache_read + output), matching main session token semantics.
+    assert.equal(sub.totalTokens, 3452 + 2022 + 63);
     assert.equal(sub.startedAtMs, Date.parse("2026-12-04T18:11:12Z"));
     assert.equal(sub.endedAtMs, Date.parse("2026-12-04T18:11:15Z"));
 
@@ -415,4 +416,269 @@ test("parseTranscriptActivity detects lazy call_mcp_tool/resources, friendly swa
   assert.equal(wa?.status, "running");
   assert.equal(wb?.model, "Gemini 3.8 Flash (Low)");
   assert.equal(wb?.status, "completed");
+});
+
+test("parseTranscriptActivity drops failed swarm add/invoke_subagent and handles switched model + long-error timestamps", () => {
+  const longErr = "x".repeat(260);
+  const transcript = [
+    line({ step_index: 0, type: "USER_INPUT", created_at: "2026-12-10T01:00:00Z", content: "<USER_REQUEST>run</USER_REQUEST>" }),
+    line({
+      step_index: 1,
+      type: "PLANNER_RESPONSE",
+      created_at: "2026-12-10T01:00:01Z",
+      tool_calls: [
+        { name: "swarm", args: { action: '"add"', name: '"way-too-long-worker-name-here"', brief: '"bad"' } },
+        { name: "swarm", args: { action: '"add"', name: '"good-worker"', brief: '"ok"' } },
+        { name: "invoke_subagent", args: { Role: '"Failed Sub"', TypeName: '"research"', Prompt: '"fail"' } }
+      ]
+    }),
+    line({
+      step_index: 2,
+      type: "GENERIC",
+      status: "ERROR",
+      error: `name "way-too-long-worker-name-here" is longer than 24 characters: ${longErr}`,
+      created_at: "2026-12-10T01:00:02Z",
+      content: "Encountered error in step execution"
+    }),
+    line({
+      step_index: 3,
+      type: "GENERIC",
+      status: "DONE",
+      created_at: "2026-12-10T01:00:03Z",
+      content: 'Created At: 2026-12-10T09:00:03+08:00\n{"status":"added","name":"good-worker","model":"gemini-4-neon-high","model_display_name":"Gemini 4 Neon (High)","conversation_id":"good-conv-1"}'
+    }),
+    line({
+      step_index: 4,
+      type: "GENERIC",
+      status: "ERROR",
+      error: `failed to launch subagent: ${longErr}`,
+      created_at: "2026-12-10T01:00:04Z",
+      content: "Encountered error"
+    }),
+    line({
+      step_index: 5,
+      type: "PLANNER_RESPONSE",
+      created_at: "2026-12-10T01:01:00Z",
+      tool_calls: [{ name: "swarm", args: { action: '"model"', name: '"good-worker"', model: '"claude-opus-5-5-high"' } }]
+    }),
+    line({
+      step_index: 6,
+      type: "GENERIC",
+      status: "DONE",
+      created_at: "2026-12-10T01:01:01Z",
+      content: 'Created At: 2026-12-10T09:01:01+08:00\n{"status":"switched","name":"good-worker","model":"claude-opus-5-5-high","model_display_name":"Claude Opus 5.5 (High)"}'
+    }),
+    line({
+      step_index: 7,
+      type: "PLANNER_RESPONSE",
+      created_at: "2026-12-10T01:02:00Z",
+      tool_calls: [{ name: "swarm", args: { action: '"model"', name: '"good-worker"', model: '"bad-model"' } }]
+    }),
+    line({
+      step_index: 8,
+      type: "GENERIC",
+      status: "ERROR",
+      error: `invalid model: ${longErr}`,
+      created_at: "2026-12-10T01:02:01Z",
+      content: "Encountered error"
+    })
+  ].join("\n");
+
+  const snap = parseTranscriptActivity(transcript, { agentState: "working" });
+  assert.equal(snap.subagents.length, 1);
+  assert.equal(snap.subagents[0].role, "good-worker");
+  assert.equal(snap.subagents[0].id, "good-conv-1");
+  assert.equal(snap.subagents[0].model, "Claude Opus 5.5 (High)");
+  assert.equal(snap.subagents[0].status, "running");
+});
+
+test("parseTranscriptActivity extracts targets for read_board, swarm_wait, post_message, schedule, and manage_subagents", () => {
+  const transcript = [
+    line({
+      step_index: 1,
+      type: "PLANNER_RESPONSE",
+      tool_calls: [
+        { name: "read_board", args: { since: "42" } },
+        { name: "read_board", args: { seqs: "[10, 12]" } },
+        { name: "swarm_wait", args: { since: "42", mentions_only: "true" } },
+        { name: "post_message", args: { text: '"@verifier [done] ready for review"' } },
+        { name: "schedule", args: { DurationSeconds: "120", Prompt: '"check build"' } },
+        { name: "schedule", args: { CronExpression: '"*/5 * * * *"', Prompt: '"poll"' } },
+        { name: "manage_subagents", args: { Action: '"list"' } }
+      ]
+    })
+  ].join("\n");
+
+  const snap = parseTranscriptActivity(transcript, { agentState: "tool_use" });
+  assert.deepEqual(
+    snap.runningTools.map(t => ({ name: t.name, target: t.target })),
+    [
+      { name: "Board", target: ">#42" },
+      { name: "Board", target: "#10,#12" },
+      { name: "SwarmWait", target: ">#42 @" },
+      { name: "Post", target: "@verifier" },
+      { name: "Schedule", target: "2m" },
+      { name: "Schedule", target: "*/5 * * * *" },
+      { name: "Agent", target: "list" }
+    ]
+  );
+});
+
+test("collectActivity reads latest truncated swarm status output.txt safely and skips unseen killed history", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-hud-trunc-status-"));
+  const convId = "conv-swarm";
+  const logsDir = path.join(dir, convId, ".system_generated", "logs");
+  const stepsDir = path.join(dir, convId, ".system_generated", "steps", "42");
+  fs.mkdirSync(logsDir, { recursive: true });
+  fs.mkdirSync(stepsDir, { recursive: true });
+  const outputPath = path.join(stepsDir, "output.txt");
+
+  const members: Array<Record<string, unknown>> = [
+    { name: "coordinator", state: "working", model_display_name: "Gemini 4 Neon (XHigh)" },
+    { name: "active-worker", state: "working", model_display_name: "Claude Opus 5.5 (High)" },
+    { name: "waiting-worker", state: "waiting", model_display_name: "Gemini 4 Neon (High)" }
+  ];
+  // Add 25 historical killed workers alphabetically after active-worker to ensure they cannot crowd it out.
+  for (let i = 1; i <= 25; i += 1) {
+    members.push({
+      name: `z-killed-${String(i).padStart(2, "0")}`,
+      state: "killed",
+      killed: true,
+      model_display_name: "Gemini 4 Neon (High)"
+    });
+  }
+  fs.writeFileSync(outputPath, JSON.stringify({ title: "Big swarm", board: "local", members }), "utf8");
+
+  fs.writeFileSync(
+    path.join(logsDir, "transcript.jsonl"),
+    [
+      line({ step_index: 0, type: "USER_INPUT", content: "<USER_REQUEST>swarm</USER_REQUEST>" }),
+      line({
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-12-10T02:00:00Z",
+        tool_calls: [{ name: "swarm", args: { action: '"add"', name: '"active-worker"', brief: '"work"' } }]
+      }),
+      line({
+        step_index: 2,
+        type: "GENERIC",
+        created_at: "2026-12-10T02:00:01Z",
+        content: 'Created At: 2026-12-10T10:00:01+08:00\n{"status":"added","name":"active-worker","model":"gemini-4-neon-high","conversation_id":"aw-1"}'
+      }),
+      line({
+        step_index: 3,
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-12-10T02:05:00Z",
+        tool_calls: [{ name: "swarm", args: { action: '"status"' } }]
+      }),
+      line({
+        step_index: 4,
+        type: "GENERIC",
+        created_at: "2026-12-10T02:05:01Z",
+        content: `Created At: 2026-12-10T10:05:01+08:00\nThe tool's output was truncated due to being too long. You can find the full output in a file at file://${outputPath}.\n\nHere is a preview with the middle of the output truncated:\n{"title":"Big swarm","board":"local","members":[{"name":"coord...`
+      })
+    ].join("\n"),
+    "utf8"
+  );
+
+  try {
+    const snap = collectActivity(convId, { brainDir: dir, agentState: "working", prefixCacheDir: "" });
+    assert.ok(snap);
+    const aw = snap.subagents.find(s => s.role === "active-worker");
+    const ww = snap.subagents.find(s => s.role === "waiting-worker");
+    assert.ok(aw, "active-worker must not be crowded out by 25 historical killed workers");
+    assert.equal(aw.id, "aw-1");
+    assert.equal(aw.model, "Claude Opus 5.5 (High)");
+    assert.equal(aw.status, "running");
+    assert.ok(ww);
+    assert.equal(ww.status, "completed");
+    assert.equal(snap.subagents.some(s => s.role.startsWith("z-killed-")), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("collectActivity preserves early skills, mcps, and subagent IDs across large transcripts and reads subagent head/tail accurately", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-hud-large-"));
+  const cacheDir = path.join(dir, "prefix-cache");
+  const parentId = "large-parent";
+  const subId = "large-sub";
+  const parentLogs = path.join(dir, parentId, ".system_generated", "logs");
+  const subLogs = path.join(dir, subId, ".system_generated", "logs");
+  fs.mkdirSync(parentLogs, { recursive: true });
+  fs.mkdirSync(subLogs, { recursive: true });
+
+  // Subagent transcript larger than 256KB so tail-only read would miss startedAtMs and distort cumulative tokens.
+  const subFiller = "a".repeat(20_000);
+  const subLines: string[] = [
+    line({ step_index: 0, type: "SYSTEM_MESSAGE", created_at: "2026-12-10T03:00:00Z", content: "boot" }),
+    line({ step_index: 1, type: "PLANNER_RESPONSE", created_at: "2026-12-10T03:00:05Z", model: "gemini-4-neon-high", input_tokens: 10000, cache_read_tokens: 0, output_tokens: 500 })
+  ];
+  for (let i = 2; i < 20; i += 1) {
+    subLines.push(line({ step_index: i, type: "GENERIC", created_at: "2026-12-10T03:01:00Z", content: subFiller }));
+  }
+  subLines.push(
+    line({ step_index: 20, type: "PLANNER_RESPONSE", created_at: "2026-12-10T03:05:00Z", model: "gemini-4-neon-xhigh", input_tokens: 4000, cache_read_tokens: 200000, output_tokens: 1200 }),
+    line({ step_index: 21, type: "GENERIC", status: "ERROR", error: "e".repeat(300), created_at: "2026-12-10T03:05:30Z", content: "err" })
+  );
+  fs.writeFileSync(path.join(subLogs, "transcript.jsonl"), subLines.join("\n"), "utf8");
+
+  // Parent transcript larger than maxBytes (we pass maxBytes=8192 to keep the test fast).
+  const parentFiller = "b".repeat(4000);
+  const parentLines: string[] = [
+    line({ step_index: 0, type: "USER_INPUT", created_at: "2026-12-10T03:00:00Z", content: "<USER_REQUEST>big</USER_REQUEST>" }),
+    line({
+      step_index: 1,
+      type: "PLANNER_RESPONSE",
+      created_at: "2026-12-10T03:00:00Z",
+      tool_calls: [
+        { name: "read_file", args: { Path: '"/Users/me/.gemini/skills/early-skill/SKILL.md"' } },
+        { name: "call_mcp_tool", args: { ServerName: '"dewu-devtools"', ToolName: '"query_logs"', Arguments: "{}" } },
+        { name: "swarm", args: { action: '"add"', name: '"long-worker"', brief: '"run"' } }
+      ]
+    }),
+    line({ step_index: 2, type: "GENERIC", created_at: "2026-12-10T03:00:01Z", content: "skill" }),
+    line({ step_index: 3, type: "GENERIC", created_at: "2026-12-10T03:00:01Z", content: "mcp" }),
+    line({
+      step_index: 4,
+      type: "GENERIC",
+      created_at: "2026-12-10T03:00:02Z",
+      content: `Created At: 2026-12-10T11:00:02+08:00\n{"status":"added","name":"long-worker","model":"gemini-4-neon-high","conversation_id":"${subId}"}`
+    })
+  ];
+  for (let i = 5; i < 12; i += 1) {
+    parentLines.push(line({ step_index: i, type: "GENERIC", created_at: "2026-12-10T03:02:00Z", content: parentFiller }));
+  }
+  parentLines.push(
+    line({ step_index: 12, type: "PLANNER_RESPONSE", created_at: "2026-12-10T03:04:00Z", tool_calls: [{ name: "swarm", args: { action: '"status"' } }] }),
+    line({
+      step_index: 13,
+      type: "GENERIC",
+      created_at: "2026-12-10T03:04:01Z",
+      content: 'Created At: 2026-12-10T11:04:01+08:00\n{"board":"local","members":[{"name":"long-worker","state":"working","model_display_name":"Gemini 4 Neon (High)"}]}'
+    })
+  );
+  fs.writeFileSync(path.join(parentLogs, "transcript.jsonl"), parentLines.join("\n"), "utf8");
+
+  try {
+    const first = collectActivity(parentId, { brainDir: dir, agentState: "working", maxBytes: 8192, prefixCacheDir: cacheDir });
+    assert.ok(first);
+    assert.deepEqual(first.skills, ["early-skill"]);
+    assert.deepEqual(first.mcps, ["dewu-devtools"]);
+    const lw = first.subagents.find(s => s.role === "long-worker");
+    assert.ok(lw);
+    assert.equal(lw.id, subId);
+    assert.equal(lw.model, "gemini-4-neon-xhigh");
+    assert.equal(lw.totalTokens, 4000 + 200000 + 1200);
+    assert.equal(lw.startedAtMs, Date.parse("2026-12-10T03:00:02Z"));
+
+    // Second read should hit the incremental prefix cache with identical results.
+    const second = collectActivity(parentId, { brainDir: dir, agentState: "working", maxBytes: 8192, prefixCacheDir: cacheDir });
+    assert.ok(second);
+    assert.deepEqual(second.skills, ["early-skill"]);
+    assert.deepEqual(second.mcps, ["dewu-devtools"]);
+    assert.equal(second.subagents.find(s => s.role === "long-worker")?.id, subId);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

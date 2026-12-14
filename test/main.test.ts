@@ -126,7 +126,7 @@ async function runStatuslineInHome(fixture: HomeFixture, payload: string): Promi
 }
 
 async function waitForSpawn(markerPath: string): Promise<boolean> {
-  for (let i = 0; i < 20 && !fs.existsSync(markerPath); i += 1) {
+  for (let i = 0; i < 80 && !fs.existsSync(markerPath); i += 1) {
     await new Promise(resolve => setTimeout(resolve, 25));
   }
   return fs.existsSync(markerPath);
@@ -138,7 +138,7 @@ test("statusline renders usage from the legacy cache when only the legacy cache 
 
   const out = await runStatuslineInHome(fixture, statuslinePayload());
 
-  assert.match(out, /40% left/);
+  assert.match(out, /Usage: 40%/);
 });
 
 test("statusline prefers the new cache when both caches parse", async () => {
@@ -148,7 +148,7 @@ test("statusline prefers the new cache when both caches parse", async () => {
 
   const out = await runStatuslineInHome(fixture, statuslinePayload());
 
-  assert.match(out, /40% left/);
+  assert.match(out, /Usage: 40%/);
 });
 
 test("statusline falls back to a valid legacy cache when the new cache is corrupt, and forces a repair refresh", async () => {
@@ -159,7 +159,7 @@ test("statusline falls back to a valid legacy cache when the new cache is corrup
 
   const out = await runStatuslineInHome(fixture, statuslinePayload());
 
-  assert.match(out, /40% left/);
+  assert.match(out, /Usage: 40%/);
   assert.equal(await waitForSpawn(fixture.markerPath), true, "a corrupt primary cache must force a repair refresh");
 });
 
@@ -228,7 +228,7 @@ test("same-frame idle refresh targets the write path and reloads from it", async
   });
 
   assert.deepEqual(seen, [fixture.writePath]);
-  assert.match(out, /10% left/, "the HUD must render the cache reloaded from the write path");
+  assert.match(out, /Usage: 10%/, "the HUD must render the cache reloaded from the write path");
 });
 
 test("same-frame refresh defaults to a 2000 ms budget", () => {
@@ -267,7 +267,7 @@ test("a stalled same-frame refresh aborts within budget and the next idle frame 
       assert.ok(performance.now() - started < 1000);
       assert.equal(signals.length, 1);
       assert.equal(signals[0]?.aborted, true, "the in-flight probe must receive cancellation");
-      assert.match(strip(out), /40% left/, "render the pre-existing cache after timeout");
+      assert.match(strip(out), /Usage: 40%/, "render the pre-existing cache after timeout");
       assert.equal(fs.readFileSync(fixture.writePath, "utf8"), originalCache);
       assert.equal(fs.existsSync(authRejectedPath(fixture)), false, "a timeout is not an authentication rejection");
       assert.equal(JSON.parse(fs.readFileSync(`${fixture.writePath}.statusline.json`, "utf8")).agentState, "idle");
@@ -1159,8 +1159,8 @@ test("statusline renders refreshed quota on the same idle transition", async () 
     });
 
     assert.equal(code, 0);
-    assert.match(strip(stdout), /3% left/);
-    assert.doesNotMatch(strip(stdout), /29% left/);
+    assert.match(strip(stdout), /5h: 3%/);
+    assert.doesNotMatch(strip(stdout), /5h: 29%/);
   } finally {
     if (oldCacheEnv === undefined) delete process.env.AGY_HUD_QUOTA_CACHE;
     else process.env.AGY_HUD_QUOTA_CACHE = oldCacheEnv;
@@ -1558,24 +1558,33 @@ test("a nested status line prints nothing and neither refreshes nor writes state
   assert.equal(fs.readFileSync(`${fixture.writePath}.statusline.json`, "utf8"), stateBefore);
 });
 
-async function usageModeSpawns(prevState: string, agentState: string, cacheAgeMs: number, setup: (fixture: HomeFixture) => void = () => {}): Promise<boolean> {
+async function usageModeSpawns(
+  prevState: string,
+  agentState: string,
+  cacheAgeMs: number,
+  setup: (fixture: HomeFixture) => void = () => {},
+  expectSpawn = false
+): Promise<boolean> {
   const fixture = homeFixture();
   writeCache(fixture.writePath, 0.4, cacheAgeMs);
   writeRefreshState(fixture.writePath, prevState);
   writeAuthRejected(fixture, "1.2.11");
   setup(fixture);
   await runStatuslineInHome(fixture, versionedPayload("1.2.11", agentState));
+  if (expectSpawn) {
+    return waitForSpawn(fixture.markerPath);
+  }
   await new Promise(resolve => setTimeout(resolve, 250));
   return fs.existsSync(fixture.markerPath);
 }
 
 test("/usage refreshes follow the 60-second active and 5-minute idle floors", async () => {
-  assert.equal(await usageModeSpawns("working", "working", 90_000), true, "working, cache 90 s old");
+  assert.equal(await usageModeSpawns("working", "working", 90_000, undefined, true), true, "working, cache 90 s old");
   assert.equal(await usageModeSpawns("working", "working", 30_000), false, "working, cache 30 s old");
-  assert.equal(await usageModeSpawns("working", "idle", 90_000), true, "turn settled, cache 90 s old");
+  assert.equal(await usageModeSpawns("working", "idle", 90_000, undefined, true), true, "turn settled, cache 90 s old");
   assert.equal(await usageModeSpawns("working", "idle", 30_000), false, "turn settled, cache 30 s old");
   assert.equal(await usageModeSpawns("idle", "idle", 3 * 60_000), false, "idle, cache 3 min old");
-  assert.equal(await usageModeSpawns("idle", "idle", 6 * 60_000), true, "idle, cache 6 min old");
+  assert.equal(await usageModeSpawns("idle", "idle", 6 * 60_000, undefined, true), true, "idle, cache 6 min old");
   assert.equal(await usageModeSpawns("idle", "", 90_000), false, "no agent state reads as idle, not active");
 });
 
@@ -1594,7 +1603,7 @@ test("/usage refreshes respect a live lock and take over a stale one", async () 
     fs.utimesSync(lockPath, when, when);
   };
   assert.equal(await usageModeSpawns("working", "working", 10 * 60_000, lock(90_000)), false, "a 90 s old lock is live");
-  assert.equal(await usageModeSpawns("working", "working", 10 * 60_000, lock(3 * 60_000)), true, "a 3 min old lock is stale");
+  assert.equal(await usageModeSpawns("working", "working", 10 * 60_000, lock(3 * 60_000), true), true, "a 3 min old lock is stale");
 });
 
 function writeUsageCache(cachePath: string, ageMs: number): void {

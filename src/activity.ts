@@ -1,6 +1,7 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
-import { resolveTranscriptPath, sanitizeTitleText } from "./summary";
+import { resolveTranscriptPath, safeConversationId, sanitizeTitleText } from "./summary";
 
 export interface RunningTool {
   name: string;
@@ -62,6 +63,7 @@ export interface CollectActivityOptions {
   toolsScope?: ToolsScope;
   runningSubagentNames?: readonly string[];
   maxBytes?: number;
+  prefixCacheDir?: string;
 }
 
 interface RawToolCall {
@@ -70,14 +72,34 @@ interface RawToolCall {
 }
 
 const defaultMaxBytes = 2 * 1024 * 1024;
+const subagentInitialTailBytes = 64 * 1024;
 const subagentMaxBytes = 256 * 1024;
+const subagentHeadBytes = 512;
+const maxTruncatedStatusBytes = 512 * 1024;
+const prefixChunkBytes = 512 * 1024;
+const maxPrefixScanBytes = 24 * 1024 * 1024;
 const maxEnrichedSubagents = 16;
 const maxEnrichedSubagentFiles = 6;
+const createdAtRegex = /"created_at"\s*:\s*"([^"]+)"/;
 
 function parseIsoMs(raw: unknown): number | undefined {
   if (typeof raw !== "string" || raw.trim() === "") return undefined;
   const ms = Date.parse(raw);
   return Number.isFinite(ms) ? ms : undefined;
+}
+
+function extractCreatedAtMs(line: string, head: string = line.slice(0, 260)): number | undefined {
+  const m = head.match(createdAtRegex);
+  if (m) return parseIsoMs(m[1]);
+  if (line.length <= head.length) return undefined;
+  const idx = line.indexOf('"created_at"', Math.max(0, head.length - 16));
+  if (idx < 0 || idx > 4096) return undefined;
+  const tailMatch = line.slice(idx, idx + 80).match(createdAtRegex);
+  return tailMatch ? parseIsoMs(tailMatch[1]) : undefined;
+}
+
+function isGenericError(head: string): boolean {
+  return /"status"\s*:\s*"ERROR"/.test(head);
 }
 
 function shortenPathsInText(text: string): string {
@@ -166,64 +188,140 @@ function buildSubagentTitle(role: string, typeName: string, prompt: string): str
   return promptTitle || cleanRole || cleanType || "subagent";
 }
 
-function extractSubagentMetrics(transcriptText: string): {
+interface SubagentMetrics {
   model?: string;
   totalTokens?: number;
   startedAtMs?: number;
   endedAtMs?: number;
-} {
-  let model: string | undefined;
-  let totalTokens = 0;
-  let hasTokens = false;
-  let startedAtMs: number | undefined;
-  let endedAtMs: number | undefined;
+}
 
-  for (const line of transcriptText.split("\n")) {
+function extractSubagentMetricsFromTail(transcriptText: string): Omit<SubagentMetrics, "startedAtMs"> & { firstSeenAtMs?: number } {
+  let model: string | undefined;
+  let totalTokens: number | undefined;
+  let endedAtMs: number | undefined;
+  let firstSeenAtMs: number | undefined;
+
+  const lines = transcriptText.split("\n");
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i];
     if (line.length < 10) continue;
     const head = line.slice(0, 260);
-    const tsMatch = head.match(/"created_at"\s*:\s*"([^"]+)"/);
-    if (tsMatch) {
-      const ts = parseIsoMs(tsMatch[1]);
-      if (ts !== undefined) {
-        if (startedAtMs === undefined) startedAtMs = ts;
-        endedAtMs = ts;
+    if (endedAtMs === undefined) {
+      const ts = extractCreatedAtMs(line, head);
+      if (ts !== undefined) endedAtMs = ts;
+    }
+    if (totalTokens === undefined && /"type"\s*:\s*"PLANNER_RESPONSE"/.test(head)) {
+      let entry: {
+        model?: unknown;
+        input_tokens?: unknown;
+        cache_read_tokens?: unknown;
+        output_tokens?: unknown;
+        created_at?: unknown;
+      };
+      try {
+        entry = JSON.parse(line) as typeof entry;
+      } catch {
+        continue;
+      }
+      if (model === undefined && typeof entry.model === "string" && entry.model.trim() !== "") {
+        model = entry.model.trim();
+      }
+      const pos = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v > 0 ? v : 0);
+      const stepTokens = pos(entry.input_tokens) + pos(entry.cache_read_tokens) + pos(entry.output_tokens);
+      if (stepTokens > 0) {
+        totalTokens = stepTokens;
+      }
+      if (endedAtMs === undefined) {
+        const ts = parseIsoMs(entry.created_at);
+        if (ts !== undefined) endedAtMs = ts;
       }
     }
-    if (!/"type"\s*:\s*"PLANNER_RESPONSE"/.test(head)) continue;
-    let entry: {
-      model?: unknown;
-      input_tokens?: unknown;
-      cache_read_tokens?: unknown;
-      output_tokens?: unknown;
-      created_at?: unknown;
-    };
-    try {
-      entry = JSON.parse(line) as typeof entry;
-    } catch {
-      continue;
-    }
-    if (typeof entry.model === "string" && entry.model.trim() !== "") {
-      model = entry.model.trim();
-    }
-    const pos = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v > 0 ? v : 0);
-    const stepTokens = pos(entry.input_tokens) + pos(entry.cache_read_tokens) + pos(entry.output_tokens);
-    if (stepTokens > 0) {
-      totalTokens += stepTokens;
-      hasTokens = true;
-    }
-    const ts = parseIsoMs(entry.created_at);
-    if (ts !== undefined) {
-      if (startedAtMs === undefined) startedAtMs = ts;
-      endedAtMs = ts;
+    if (endedAtMs !== undefined && model !== undefined && totalTokens !== undefined) {
+      break;
     }
   }
 
-  return {
-    model,
-    totalTokens: hasTokens ? totalTokens : undefined,
-    startedAtMs,
-    endedAtMs
-  };
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (line.length < 10) continue;
+    const ts = extractCreatedAtMs(line);
+    if (ts !== undefined) {
+      firstSeenAtMs = ts;
+      break;
+    }
+  }
+
+  return { model, totalTokens, endedAtMs, firstSeenAtMs };
+}
+
+function readSubagentMetrics(filePath: string, needStart: boolean): SubagentMetrics | null {
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(filePath, "r");
+    const stat = fs.fstatSync(fd);
+    if (stat.size <= 0) return null;
+
+    let startedAtMs: number | undefined;
+    if (needStart) {
+      const headLen = Math.min(stat.size, subagentHeadBytes);
+      const headBuf = Buffer.allocUnsafe(headLen);
+      const headRead = fs.readSync(fd, headBuf, 0, headLen, 0);
+      if (headRead > 0) {
+        const headText = headBuf.toString("utf8", 0, headRead);
+        for (const line of headText.split("\n")) {
+          if (line.length < 10) continue;
+          const ts = extractCreatedAtMs(line);
+          if (ts !== undefined) {
+            startedAtMs = ts;
+            break;
+          }
+        }
+      }
+    }
+
+    const readTailFromFd = (windowBytes: number): string => {
+      const readSize = Math.min(stat.size, windowBytes);
+      const startOffset = stat.size - readSize;
+      const buf = Buffer.allocUnsafe(readSize);
+      const bytesRead = fs.readSync(fd!, buf, 0, readSize, startOffset);
+      if (bytesRead <= 0) return "";
+      const text = buf.toString("utf8", 0, bytesRead);
+      if (startOffset > 0) {
+        const nl = text.indexOf("\n");
+        return nl >= 0 ? text.slice(nl + 1) : "";
+      }
+      return text;
+    };
+
+    const initialText = readTailFromFd(subagentInitialTailBytes);
+    let tailMetrics = initialText ? extractSubagentMetricsFromTail(initialText) : {};
+    if (
+      (tailMetrics.model === undefined || tailMetrics.totalTokens === undefined) &&
+      stat.size > subagentInitialTailBytes
+    ) {
+      const widerText = readTailFromFd(subagentMaxBytes);
+      if (widerText) {
+        tailMetrics = extractSubagentMetricsFromTail(widerText);
+      }
+    }
+
+    return {
+      model: tailMetrics.model,
+      totalTokens: tailMetrics.totalTokens,
+      startedAtMs: startedAtMs ?? tailMetrics.firstSeenAtMs,
+      endedAtMs: tailMetrics.endedAtMs
+    };
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
 }
 
 const friendlyToolNames = new Map<string, string>([
@@ -434,6 +532,52 @@ export function extractToolTarget(rawName: string, args: Record<string, unknown>
   if (clean === "manage_task") {
     return sanitizeTitleText(stringArg(args, ["Action"]));
   }
+  if (clean === "manage_subagents") {
+    return sanitizeTitleText(stringArg(args, ["Action", "action"]));
+  }
+  if (clean === "read_board") {
+    const seqs = decodeArg(args.seqs);
+    if (Array.isArray(seqs) && seqs.length > 0) {
+      const nums = seqs.filter(n => typeof n === "number" || typeof n === "string").slice(0, 3).map(n => `#${String(n).trim()}`);
+      if (nums.length > 0) return sanitizeTitleText(nums.join(","));
+    }
+    const since = decodeArg(args.since);
+    if (typeof since === "number" && Number.isFinite(since)) return `>#${Math.trunc(since)}`;
+    if (typeof since === "string" && since.trim() !== "") return sanitizeTitleText(`>#${since.trim()}`);
+    if (decodeArg(args.status) === true) return "status";
+    return "";
+  }
+  if (clean === "swarm_wait") {
+    const since = decodeArg(args.since);
+    const mentionsOnly = decodeArg(args.mentions_only) === true;
+    let base = "";
+    if (typeof since === "number" && Number.isFinite(since)) base = `>#${Math.trunc(since)}`;
+    else if (typeof since === "string" && since.trim() !== "") base = `>#${since.trim()}`;
+    if (base) return sanitizeTitleText(mentionsOnly ? `${base} @` : base);
+    return mentionsOnly ? "@" : "";
+  }
+  if (clean === "post_message") {
+    const text = stringArg(args, ["text", "Text"]);
+    if (!text) return "";
+    const mentionMatch = text.match(/^(@[A-Za-z0-9._-]+(?:\s+@[A-Za-z0-9._-]+)?)/);
+    if (mentionMatch && mentionMatch[1]) {
+      return sanitizeTitleText(mentionMatch[1]);
+    }
+    const firstLine = sanitizeTitleText(text.split(/\r?\n/)[0] ?? text);
+    return firstLine.length > 24 ? `${firstLine.slice(0, 23)}…` : firstLine;
+  }
+  if (clean === "schedule") {
+    const dur = decodeArg(args.DurationSeconds ?? args.duration_seconds);
+    if (typeof dur === "number" && Number.isFinite(dur) && dur > 0) {
+      const secs = Math.round(dur);
+      if (secs >= 3600 && secs % 3600 === 0) return `${secs / 3600}h`;
+      if (secs >= 60 && secs % 60 === 0) return `${secs / 60}m`;
+      return `${secs}s`;
+    }
+    const cron = stringArg(args, ["CronExpression", "cron_expression"]);
+    if (cron) return sanitizeTitleText(cron);
+    return "";
+  }
   if (clean === "swarm") {
     const action = sanitizeTitleText(stringArg(args, ["action"]));
     const name = sanitizeTitleText(stringArg(args, ["name"]));
@@ -499,25 +643,42 @@ function parseUpdateSteps(args: Record<string, unknown> | undefined): StepsProgr
   };
 }
 
-function readTailText(filePath: string, maxBytes: number): string {
+interface TailReadResult {
+  text: string;
+  fileSize: number;
+  tailAlignedOffset: number;
+}
+
+function readTailWithOffset(filePath: string, maxBytes: number): TailReadResult | null {
   let fd: number | undefined;
   try {
     fd = fs.openSync(filePath, "r");
     const stat = fs.fstatSync(fd);
-    if (stat.size <= 0) return "";
+    if (stat.size <= 0) return null;
     const readSize = Math.min(stat.size, maxBytes);
     const startOffset = stat.size - readSize;
-    const buf = Buffer.alloc(readSize);
+    const buf = Buffer.allocUnsafe(readSize);
     const bytesRead = fs.readSync(fd, buf, 0, readSize, startOffset);
-    if (bytesRead <= 0) return "";
-    const text = buf.toString("utf8", 0, bytesRead);
+    if (bytesRead <= 0) return null;
+    const view = bytesRead === readSize ? buf : buf.subarray(0, bytesRead);
     if (startOffset > 0) {
-      const nl = text.indexOf("\n");
-      return nl >= 0 ? text.slice(nl + 1) : "";
+      const nlByte = view.indexOf(0x0a);
+      if (nlByte < 0) {
+        return { text: "", fileSize: stat.size, tailAlignedOffset: startOffset + bytesRead };
+      }
+      return {
+        text: view.toString("utf8", nlByte + 1),
+        fileSize: stat.size,
+        tailAlignedOffset: startOffset + nlByte + 1
+      };
     }
-    return text;
+    return {
+      text: view.toString("utf8"),
+      fileSize: stat.size,
+      tailAlignedOffset: 0
+    };
   } catch {
-    return "";
+    return null;
   } finally {
     if (fd !== undefined) {
       try {
@@ -529,8 +690,253 @@ function readTailText(filePath: string, maxBytes: number): string {
   }
 }
 
+interface PrefixSubagentInfo {
+  id?: string;
+  model?: string;
+  startedAtMs?: number;
+}
+
+interface PrefixIndex {
+  v: 1;
+  offset: number;
+  skills: string[];
+  mcps: string[];
+  subagentsByRole: Record<string, PrefixSubagentInfo>;
+}
+
+function defaultPrefixCacheDir(homedir: string = os.homedir()): string {
+  const xdg = process.env.XDG_CACHE_HOME;
+  if (xdg && path.isAbsolute(xdg)) {
+    return path.join(xdg, "agy-hud", "activity-index");
+  }
+  return homedir ? path.join(homedir, ".cache", "agy-hud", "activity-index") : "";
+}
+
+function loadPrefixCache(cachePath: string): PrefixIndex | null {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(cachePath, "utf8")) as Partial<PrefixIndex>;
+    if (
+      parsed &&
+      parsed.v === 1 &&
+      typeof parsed.offset === "number" &&
+      Number.isFinite(parsed.offset) &&
+      parsed.offset >= 0 &&
+      Array.isArray(parsed.skills) &&
+      Array.isArray(parsed.mcps) &&
+      parsed.subagentsByRole &&
+      typeof parsed.subagentsByRole === "object"
+    ) {
+      return {
+        v: 1,
+        offset: Math.trunc(parsed.offset),
+        skills: parsed.skills.filter((s): s is string => typeof s === "string"),
+        mcps: parsed.mcps.filter((s): s is string => typeof s === "string"),
+        subagentsByRole: parsed.subagentsByRole as Record<string, PrefixSubagentInfo>
+      };
+    }
+  } catch {
+    // ignore corrupt or missing cache
+  }
+  return null;
+}
+
+function savePrefixCache(cachePath: string, data: PrefixIndex): void {
+  try {
+    fs.mkdirSync(path.dirname(cachePath), { recursive: true, mode: 0o700 });
+    const tmpPath = `${cachePath}.${process.pid}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(data), { encoding: "utf8", mode: 0o600 });
+    fs.renameSync(tmpPath, cachePath);
+  } catch {
+    // Cache writes are best-effort; never fail HUD rendering.
+  }
+}
+
+// "mcp_" covers call_mcp_tool, mcp__*, and mcp_*; "_resource" covers list_resources and read_resource.
+const prefixNeedles = [
+  Buffer.from("SKILL.md"),
+  Buffer.from("conversation_id"),
+  Buffer.from("mcp_"),
+  Buffer.from("_resource")
+];
+
+function extractPrefixLineMetadata(
+  line: string,
+  knownServers: readonly string[],
+  skillSet: Set<string>,
+  mcpSet: Set<string>,
+  subagentsByRole: Record<string, PrefixSubagentInfo>
+): void {
+  if (line.length < 10) return;
+  const head = line.slice(0, 260);
+  if (/"type"\s*:\s*"PLANNER_RESPONSE"/.test(head)) {
+    if (!line.includes('"tool_calls"')) return;
+    let entry: { tool_calls?: unknown };
+    try {
+      entry = JSON.parse(line) as { tool_calls?: unknown };
+    } catch {
+      return;
+    }
+    if (!Array.isArray(entry.tool_calls)) return;
+    for (const item of entry.tool_calls) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const tc = item as RawToolCall;
+      const rawName = typeof tc.name === "string" ? tc.name.replace(/^default_api:/, "") : "";
+      if (!rawName) continue;
+      const skill = extractSkillFromToolCall(rawName, tc.args);
+      if (skill) skillSet.add(skill);
+      const mcp = extractMcpServer(rawName, knownServers, tc.args);
+      if (mcp) mcpSet.add(mcp);
+    }
+    return;
+  }
+  if (
+    /"type"\s*:\s*"GENERIC"/.test(head) &&
+    !isGenericError(head) &&
+    line.length < 65536 &&
+    line.includes("conversation_id") &&
+    (line.includes('\\"status\\":\\"added\\"') || line.includes('\\"status\\": \\"added\\"'))
+  ) {
+    const parsed = parseGenericJsonContent(line);
+    if (!parsed || parsed.obj.status !== "added") return;
+    const entries: Array<Record<string, unknown>> = Array.isArray(parsed.obj.workers)
+      ? parsed.obj.workers.filter((w): w is Record<string, unknown> => Boolean(w && typeof w === "object"))
+      : Array.isArray(parsed.obj.members)
+        ? parsed.obj.members.filter((w): w is Record<string, unknown> => Boolean(w && typeof w === "object"))
+        : [parsed.obj];
+    for (const rec of entries) {
+      const workerName = sanitizeTitleText(typeof rec.name === "string" ? rec.name : "");
+      const convId = typeof rec.conversation_id === "string" ? rec.conversation_id.trim() : "";
+      const modelVal = sanitizeTitleText(
+        (typeof rec.model_display_name === "string" && rec.model_display_name) ||
+        (typeof rec.model === "string" ? rec.model : "")
+      );
+      if (!workerName) continue;
+      const key = workerName.toLowerCase();
+      const prev = subagentsByRole[key] ?? {};
+      subagentsByRole[key] = {
+        id: convId && safeConversationId.test(convId) ? convId : prev.id,
+        model: modelVal && modelVal.toLowerCase() !== "inherit" ? modelVal : prev.model,
+        startedAtMs: parsed.createdAtMs ?? prev.startedAtMs
+      };
+    }
+  }
+}
+
+function readPrefixIndex(
+  transcriptPath: string,
+  conversationId: string,
+  prefixEnd: number,
+  knownServers: readonly string[],
+  homedir: string | undefined,
+  prefixCacheDirOpt: string | undefined
+): PrefixIndex | null {
+  if (prefixEnd <= 0) return null;
+  const cacheDir = prefixCacheDirOpt !== undefined ? prefixCacheDirOpt : defaultPrefixCacheDir(homedir);
+  const cachePath = cacheDir && safeConversationId.test(conversationId)
+    ? path.join(cacheDir, `${conversationId}.json`)
+    : "";
+
+  const cached = cachePath ? loadPrefixCache(cachePath) : null;
+  const canReuse = cached !== null && cached.offset <= prefixEnd;
+  const skillSet = new Set<string>(canReuse ? cached.skills : []);
+  const mcpSet = new Set<string>(canReuse ? cached.mcps : []);
+  const subagentsByRole: Record<string, PrefixSubagentInfo> = canReuse ? { ...cached.subagentsByRole } : {};
+
+  let scanStart = canReuse ? cached.offset : 0;
+  if (prefixEnd - scanStart > maxPrefixScanBytes) {
+    scanStart = prefixEnd - maxPrefixScanBytes;
+  }
+
+  if (scanStart < prefixEnd) {
+    let fd: number | undefined;
+    try {
+      fd = fs.openSync(transcriptPath, "r");
+      const buf = Buffer.allocUnsafe(prefixChunkBytes);
+      let pos = scanStart;
+      // Align mid-file starts to the next newline so we never parse half a line.
+      if (pos > 0 && !canReuse) {
+        const alignLen = Math.min(64 * 1024, prefixEnd - pos);
+        const alignRead = fs.readSync(fd, buf, 0, alignLen, pos);
+        const firstNl = alignRead > 0 ? buf.subarray(0, alignRead).indexOf(0x0a) : -1;
+        if (firstNl >= 0) pos += firstNl + 1;
+      }
+      while (pos < prefixEnd) {
+        const remaining = prefixEnd - pos;
+        const toRead = Math.min(prefixChunkBytes, remaining);
+        const bytesRead = fs.readSync(fd, buf, 0, toRead, pos);
+        if (bytesRead <= 0) break;
+        const view = bytesRead === prefixChunkBytes ? buf : buf.subarray(0, bytesRead);
+        let effectiveEnd = bytesRead;
+        if (pos + bytesRead < prefixEnd) {
+          const lastNl = view.lastIndexOf(0x0a);
+          if (lastNl >= 0) {
+            effectiveEnd = lastNl + 1;
+          }
+        }
+        const slice = effectiveEnd === bytesRead ? view : view.subarray(0, effectiveEnd);
+        const seenLineStarts = new Set<number>();
+        for (const needle of prefixNeedles) {
+          let hit = slice.indexOf(needle);
+          while (hit >= 0) {
+            const lineStart = slice.lastIndexOf(0x0a, hit) + 1;
+            if (!seenLineStarts.has(lineStart)) {
+              seenLineStarts.add(lineStart);
+              const nextNl = slice.indexOf(0x0a, hit);
+              const lineEnd = nextNl >= 0 ? nextNl : slice.length;
+              if (lineEnd > lineStart && lineEnd - lineStart < 256 * 1024) {
+                extractPrefixLineMetadata(
+                  slice.toString("utf8", lineStart, lineEnd),
+                  knownServers,
+                  skillSet,
+                  mcpSet,
+                  subagentsByRole
+                );
+              }
+            }
+            hit = slice.indexOf(needle, hit + needle.length);
+          }
+        }
+        pos += effectiveEnd;
+      }
+    } catch {
+      // Return whatever we already have on read failure.
+    } finally {
+      if (fd !== undefined) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  const nextIndex: PrefixIndex = {
+    v: 1,
+    offset: prefixEnd,
+    skills: [...skillSet],
+    mcps: [...mcpSet],
+    subagentsByRole
+  };
+  if (cachePath && (!canReuse || cached.offset !== prefixEnd)) {
+    savePrefixCache(cachePath, nextIndex);
+  }
+  return nextIndex;
+}
+
 interface TrackedSubagent extends SubagentActivity {
   turnIndex: number;
+}
+
+interface PendingSlot {
+  tc: RawToolCall;
+  subagents?: TrackedSubagent[];
+  modelRevert?: { sub: TrackedSubagent; prevModel?: string };
+}
+
+interface TruncatedStatusRef {
+  filePath: string;
+  createdAtMs?: number;
 }
 
 function parseGenericJsonContent(line: string): { obj: Record<string, unknown>; createdAtMs?: number } | null {
@@ -555,10 +961,108 @@ function parseGenericJsonContent(line: string): { obj: Record<string, unknown>; 
   }
 }
 
-export function parseTranscriptActivity(
+function extractTruncatedOutputPath(line: string): string {
+  const m = line.match(/file:\/\/([^\s\\"]+?output\.txt)/);
+  if (!m || !m[1]) return "";
+  try {
+    return decodeURIComponent(m[1]);
+  } catch {
+    return m[1];
+  }
+}
+
+function applySwarmMembersSnapshot(
+  members: readonly unknown[],
+  createdAtMs: number | undefined,
+  turnIndex: number,
+  trackedSubagents: TrackedSubagent[],
+  subagentById: Map<string, TrackedSubagent>
+): void {
+  for (const item of members) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const memberName = sanitizeTitleText(typeof rec.name === "string" ? rec.name : "");
+    if (!memberName || memberName.toLowerCase() === "coordinator") continue;
+    const stateStr = typeof rec.state === "string" ? rec.state.trim().toLowerCase() : "";
+    const isKilled = stateStr === "killed" || rec.killed === true;
+    const mappedStatus: SubagentStatus =
+      stateStr === "working" || stateStr === "running"
+        ? "running"
+        : stateStr === "failed" || stateStr === "error"
+          ? "failed"
+          : "completed";
+    const modelVal = sanitizeTitleText(
+      (typeof rec.model_display_name === "string" && rec.model_display_name) ||
+      (typeof rec.model === "string" ? rec.model : "")
+    );
+    const convId = typeof rec.conversation_id === "string" ? rec.conversation_id.trim() : "";
+    const targetKey = memberName.toLowerCase();
+    let targetSub = [...trackedSubagents].reverse().find(
+      s => s.typeName === "swarm" && s.role.toLowerCase() === targetKey
+    );
+    if (!targetSub) {
+      // Do not materialize historical killed workers that are not already tracked; long-running
+      // swarms can accumulate dozens of killed entries that would otherwise crowd out live ones.
+      if (isKilled) continue;
+      targetSub = {
+        role: memberName,
+        typeName: "swarm",
+        title: memberName,
+        status: mappedStatus,
+        turnIndex
+      };
+      trackedSubagents.push(targetSub);
+    } else {
+      targetSub.status = mappedStatus;
+      if (mappedStatus === "completed" && targetSub.endedAtMs === undefined && createdAtMs !== undefined) {
+        targetSub.endedAtMs = createdAtMs;
+      }
+    }
+    if (modelVal && modelVal.toLowerCase() !== "inherit") {
+      targetSub.model = modelVal;
+    }
+    if (convId && !targetSub.id && safeConversationId.test(convId)) {
+      targetSub.id = convId;
+      subagentById.set(convId, targetSub);
+    }
+  }
+}
+
+function selectTopSubagents(trackedSubagents: TrackedSubagent[], turnIndex: number): SubagentActivity[] {
+  let chosen: TrackedSubagent[];
+  if (trackedSubagents.length <= maxEnrichedSubagents) {
+    chosen = trackedSubagents;
+  } else {
+    const keepIndices = new Set<number>();
+    for (let i = trackedSubagents.length - 1; i >= 0 && keepIndices.size < maxEnrichedSubagents; i -= 1) {
+      const st = trackedSubagents[i].status;
+      if (st === "running" || st === "failed") {
+        keepIndices.add(i);
+      }
+    }
+    for (let i = trackedSubagents.length - 1; i >= 0 && keepIndices.size < maxEnrichedSubagents; i -= 1) {
+      keepIndices.add(i);
+    }
+    chosen = [...keepIndices].sort((a, b) => a - b).map(i => trackedSubagents[i]);
+  }
+  return chosen.map(({ turnIndex: ti, ...rest }) => ({
+    ...rest,
+    inCurrentTurn: ti === turnIndex || rest.status === "running"
+  }));
+}
+
+interface InternalParseResult {
+  snapshot: ActivitySnapshot;
+  trackedSubagents: TrackedSubagent[];
+  subagentById: Map<string, TrackedSubagent>;
+  turnIndex: number;
+  latestTruncatedStatus: TruncatedStatusRef | null;
+}
+
+function parseTranscriptActivityInternal(
   text: string,
   opts: { agentState?: string; knownMcpServers?: readonly string[]; toolsScope?: ToolsScope } = {}
-): ActivitySnapshot {
+): InternalParseResult {
   const knownServers = opts.knownMcpServers ?? [];
   const toolsScope: ToolsScope = opts.toolsScope ?? "turn";
   const counts = new Map<string, { count: number; lastOrder: number }>();
@@ -569,14 +1073,29 @@ export function parseTranscriptActivity(
   let turnIndex = 0;
   const trackedSubagents: TrackedSubagent[] = [];
   const subagentById = new Map<string, TrackedSubagent>();
+  let latestTruncatedStatus: TruncatedStatusRef | null = null;
+
   const resetFinishedSteps = () => {
     if (latestSteps !== null && latestSteps.done >= latestSteps.total) {
       latestSteps = null;
     }
   };
 
-  let pendingBatch: Array<{ tc: RawToolCall; subagent?: TrackedSubagent }> = [];
+  let pendingBatch: PendingSlot[] = [];
   let completedInBatch = 0;
+
+  const removeTrackedSubagents = (targets: readonly TrackedSubagent[]) => {
+    const targetSet = new Set(targets);
+    for (let i = trackedSubagents.length - 1; i >= 0; i -= 1) {
+      if (targetSet.has(trackedSubagents[i])) {
+        const removed = trackedSubagents[i];
+        if (removed.id && subagentById.get(removed.id) === removed) {
+          subagentById.delete(removed.id);
+        }
+        trackedSubagents.splice(i, 1);
+      }
+    }
+  };
 
   const recordCompleted = (tc: RawToolCall) => {
     const rawName = typeof tc.name === "string" ? tc.name.replace(/^default_api:/, "") : "";
@@ -587,13 +1106,16 @@ export function parseTranscriptActivity(
     counts.set(label, { count: (prev?.count ?? 0) + 1, lastOrder: order });
   };
 
-  const inspectMetadata = (tc: RawToolCall, createdAtMs?: number): TrackedSubagent | undefined => {
+  const inspectMetadata = (
+    tc: RawToolCall,
+    createdAtMs?: number
+  ): { subagents?: TrackedSubagent[]; modelRevert?: { sub: TrackedSubagent; prevModel?: string } } => {
     const rawName = typeof tc.name === "string" ? tc.name.replace(/^default_api:/, "") : "";
-    if (!rawName) return undefined;
+    if (!rawName) return {};
     if (rawName === "update_steps") {
       const parsed = parseUpdateSteps(tc.args);
       if (parsed) latestSteps = parsed;
-      return undefined;
+      return {};
     }
     const skill = extractSkillFromToolCall(rawName, tc.args);
     if (skill) skillSet.add(skill);
@@ -615,7 +1137,7 @@ export function parseTranscriptActivity(
         turnIndex
       };
       trackedSubagents.push(sub);
-      return sub;
+      return { subagents: [sub] };
     }
     if (rawName === "manage_subagents") {
       const action = stringArg(tc.args, ["Action", "action"]);
@@ -639,7 +1161,7 @@ export function parseTranscriptActivity(
           }
         }
       }
-      return undefined;
+      return {};
     }
     if (rawName === "swarm" && stringArg(tc.args, ["action"]) === "kill") {
       const name = sanitizeTitleText(stringArg(tc.args, ["name"])).toLowerCase();
@@ -653,7 +1175,7 @@ export function parseTranscriptActivity(
           }
         }
       }
-      return undefined;
+      return {};
     }
     if (rawName === "swarm" && stringArg(tc.args, ["action"]) === "model") {
       const name = sanitizeTitleText(stringArg(tc.args, ["name"])).toLowerCase();
@@ -662,12 +1184,13 @@ export function parseTranscriptActivity(
         for (let i = trackedSubagents.length - 1; i >= 0; i -= 1) {
           const sub = trackedSubagents[i];
           if (sub.typeName === "swarm" && sub.role.toLowerCase() === name) {
+            const prevModel = sub.model;
             sub.model = nextModel;
-            break;
+            return { modelRevert: { sub, prevModel } };
           }
         }
       }
-      return undefined;
+      return {};
     }
     if (rawName === "swarm" && stringArg(tc.args, ["action"]) === "add") {
       const baseName = sanitizeTitleText(stringArg(tc.args, ["name"]) || "worker");
@@ -679,7 +1202,7 @@ export function parseTranscriptActivity(
         ? Math.min(decodedTasks.length, 32)
         : (typeof rawN === "number" && Number.isFinite(rawN) && rawN > 1 ? Math.min(Math.trunc(rawN), 32) : 0);
       if (shardCount > 0) {
-        let firstSub: TrackedSubagent | undefined;
+        const created: TrackedSubagent[] = [];
         for (let i = 0; i < shardCount; i += 1) {
           const shardName = `${baseName}-${i + 1}`;
           const taskSlice = Array.isArray(decodedTasks) && typeof decodedTasks[i] === "string"
@@ -696,9 +1219,9 @@ export function parseTranscriptActivity(
             turnIndex
           };
           trackedSubagents.push(sub);
-          if (!firstSub) firstSub = sub;
+          created.push(sub);
         }
-        return firstSub;
+        return { subagents: created };
       }
       const sub: TrackedSubagent = {
         role: baseName,
@@ -711,9 +1234,42 @@ export function parseTranscriptActivity(
         turnIndex
       };
       trackedSubagents.push(sub);
-      return sub;
+      return { subagents: [sub] };
     }
-    return undefined;
+    return {};
+  };
+
+  const rollbackFailedPendingSlot = (line: string, slot: PendingSlot | undefined) => {
+    // Prefer an exact role match when multiple calls ran in parallel, so out-of-order failures
+    // from another tool cannot accidentally roll back a healthy subagent launch.
+    if (pendingBatch.length > 1) {
+      for (const candidate of pendingBatch) {
+        if (candidate.subagents && candidate.subagents.some(s => !s.id && line.includes(s.role))) {
+          removeTrackedSubagents(candidate.subagents);
+          candidate.subagents = undefined;
+          return;
+        }
+        if (candidate.modelRevert && line.includes(candidate.modelRevert.sub.role)) {
+          candidate.modelRevert.sub.model = candidate.modelRevert.prevModel;
+          candidate.modelRevert = undefined;
+          return;
+        }
+      }
+    }
+    if (!slot) return;
+    if (slot.subagents && slot.subagents.length > 0) {
+      const looksUnrelated =
+        pendingBatch.length > 1 &&
+        (line.includes("no edits were applied") || line.includes("Command exited"));
+      if (!looksUnrelated && slot.subagents.every(s => !s.id)) {
+        removeTrackedSubagents(slot.subagents);
+        slot.subagents = undefined;
+      }
+    }
+    if (slot.modelRevert) {
+      slot.modelRevert.sub.model = slot.modelRevert.prevModel;
+      slot.modelRevert = undefined;
+    }
   };
 
   const flushPendingAsCompleted = () => {
@@ -728,17 +1284,22 @@ export function parseTranscriptActivity(
     if (line.length < 10) continue;
     const head = line.slice(0, 260);
     if (/"type"\s*:\s*"GENERIC"/.test(head)) {
-      if (line.includes("conversationId") && line.includes("Created the following subagent")) {
+      const slot = completedInBatch < pendingBatch.length ? pendingBatch[completedInBatch] : undefined;
+      if (isGenericError(head)) {
+        rollbackFailedPendingSlot(line, slot);
+      } else if (line.includes("conversationId") && line.includes("Created the following subagent")) {
         const idMatch = line.match(/conversationId\\*"\s*:\s*\\*"([0-9A-Za-z_-]{1,128})/);
         if (idMatch && idMatch[1]) {
+          const pendingSub = pendingBatch
+            .flatMap(s => s.subagents ?? [])
+            .find(s => !s.id && s.typeName !== "swarm");
           const targetSub =
-            pendingBatch.find(slot => slot.subagent && !slot.subagent.id)?.subagent ??
+            pendingSub ??
             [...trackedSubagents].reverse().find(s => !s.id && s.typeName !== "swarm");
           if (targetSub) {
             targetSub.id = idMatch[1];
             subagentById.set(idMatch[1], targetSub);
-            const tsMatch = head.match(/"created_at"\s*:\s*"([^"]+)"/);
-            const ts = tsMatch ? parseIsoMs(tsMatch[1]) : undefined;
+            const ts = extractCreatedAtMs(line, head);
             if (ts !== undefined) {
               targetSub.startedAtMs = ts;
             }
@@ -784,7 +1345,7 @@ export function parseTranscriptActivity(
               };
               trackedSubagents.push(targetSub);
             }
-            if (convId && /^[0-9A-Za-z_-]{1,128}$/.test(convId)) {
+            if (convId && safeConversationId.test(convId)) {
               targetSub.id = convId;
               subagentById.set(convId, targetSub);
             }
@@ -797,60 +1358,56 @@ export function parseTranscriptActivity(
           }
         }
       } else if (
+        line.length < 32768 &&
+        (line.includes('\\"status\\":\\"switched\\"') || line.includes('\\"status\\": \\"switched\\"'))
+      ) {
+        const parsed = parseGenericJsonContent(line);
+        if (parsed && parsed.obj.status === "switched") {
+          const workerName = sanitizeTitleText(typeof parsed.obj.name === "string" ? parsed.obj.name : "");
+          const modelVal = sanitizeTitleText(
+            (typeof parsed.obj.model_display_name === "string" && parsed.obj.model_display_name) ||
+            (typeof parsed.obj.model === "string" ? parsed.obj.model : "")
+          );
+          if (workerName && modelVal && modelVal.toLowerCase() !== "inherit") {
+            const targetKey = workerName.toLowerCase();
+            const targetSub = [...trackedSubagents].reverse().find(
+              s => s.typeName === "swarm" && s.role.toLowerCase() === targetKey
+            );
+            if (targetSub) {
+              targetSub.model = modelVal;
+            }
+          }
+        }
+      } else if (
+        line.includes("The tool's output was truncated") &&
+        line.includes("output.txt") &&
+        (
+          (slot &&
+            typeof slot.tc.name === "string" &&
+            slot.tc.name.replace(/^default_api:/, "") === "swarm" &&
+            stringArg(slot.tc.args, ["action"]) === "status") ||
+          (line.includes('\\"board\\"') && line.includes('\\"members\\"'))
+        )
+      ) {
+        const outputPath = extractTruncatedOutputPath(line);
+        if (outputPath) {
+          latestTruncatedStatus = {
+            filePath: outputPath,
+            createdAtMs: extractCreatedAtMs(line, head)
+          };
+        }
+      } else if (
         line.length < 65536 &&
         line.includes('\\"members\\"') &&
         line.includes('\\"board\\"')
       ) {
         const parsed = parseGenericJsonContent(line);
         if (parsed && Array.isArray(parsed.obj.members)) {
-          for (const item of parsed.obj.members) {
-            if (!item || typeof item !== "object") continue;
-            const rec = item as Record<string, unknown>;
-            const memberName = sanitizeTitleText(typeof rec.name === "string" ? rec.name : "");
-            if (!memberName || memberName.toLowerCase() === "coordinator") continue;
-            const stateStr = typeof rec.state === "string" ? rec.state.trim().toLowerCase() : "";
-            const mappedStatus: SubagentStatus =
-              stateStr === "working" || stateStr === "running"
-                ? "running"
-                : stateStr === "failed" || stateStr === "error"
-                  ? "failed"
-                  : "completed";
-            const modelVal = sanitizeTitleText(
-              (typeof rec.model_display_name === "string" && rec.model_display_name) ||
-              (typeof rec.model === "string" ? rec.model : "")
-            );
-            const convId = typeof rec.conversation_id === "string" ? rec.conversation_id.trim() : "";
-            const targetKey = memberName.toLowerCase();
-            let targetSub = [...trackedSubagents].reverse().find(
-              s => s.typeName === "swarm" && s.role.toLowerCase() === targetKey
-            );
-            if (!targetSub) {
-              targetSub = {
-                role: memberName,
-                typeName: "swarm",
-                title: memberName,
-                status: mappedStatus,
-                turnIndex
-              };
-              trackedSubagents.push(targetSub);
-            } else {
-              targetSub.status = mappedStatus;
-              if (mappedStatus === "completed" && targetSub.endedAtMs === undefined && parsed.createdAtMs !== undefined) {
-                targetSub.endedAtMs = parsed.createdAtMs;
-              }
-            }
-            if (modelVal && modelVal.toLowerCase() !== "inherit") {
-              targetSub.model = modelVal;
-            }
-            if (convId && !targetSub.id && /^[0-9A-Za-z_-]{1,128}$/.test(convId)) {
-              targetSub.id = convId;
-              subagentById.set(convId, targetSub);
-            }
-          }
+          applySwarmMembersSnapshot(parsed.obj.members, parsed.createdAtMs, turnIndex, trackedSubagents, subagentById);
+          latestTruncatedStatus = null;
         }
       }
-      if (completedInBatch < pendingBatch.length) {
-        const slot = pendingBatch[completedInBatch];
+      if (slot) {
         recordCompleted(slot.tc);
         completedInBatch += 1;
       }
@@ -864,8 +1421,7 @@ export function parseTranscriptActivity(
           if (sub) {
             sub.status = "completed";
             const msgTs = line.match(/timestamp=([^\s\\\]"]+)/);
-            const headTs = head.match(/"created_at"\s*:\s*"([^"]+)"/);
-            sub.endedAtMs = parseIsoMs(msgTs?.[1]) ?? parseIsoMs(headTs?.[1]);
+            sub.endedAtMs = parseIsoMs(msgTs?.[1]) ?? extractCreatedAtMs(line, head);
           }
         }
       }
@@ -897,12 +1453,12 @@ export function parseTranscriptActivity(
       continue;
     }
     const createdAtMs = parseIsoMs(entry.created_at);
-    const batch: Array<{ tc: RawToolCall; subagent?: TrackedSubagent }> = [];
+    const batch: PendingSlot[] = [];
     for (const item of entry.tool_calls) {
       if (item === null || typeof item !== "object" || Array.isArray(item)) continue;
       const tc = item as RawToolCall;
-      const subagent = inspectMetadata(tc, createdAtMs);
-      batch.push({ tc, subagent });
+      const meta = inspectMetadata(tc, createdAtMs);
+      batch.push({ tc, subagents: meta.subagents, modelRevert: meta.modelRevert });
     }
     pendingBatch = batch;
     completedInBatch = 0;
@@ -932,35 +1488,116 @@ export function parseTranscriptActivity(
     .sort((a, b) => b[1].count - a[1].count || b[1].lastOrder - a[1].lastOrder)
     .map(([name, info]) => ({ name, count: info.count }));
 
-  // Keep up to the most recent subagents across the session so payload.subagents from earlier turns
-  // can still match their full task title, real model, duration, and token usage.
-  const allSubagents = trackedSubagents
-    .slice(-maxEnrichedSubagents)
-    .map(({ turnIndex: ti, ...rest }) => ({
-      ...rest,
-      inCurrentTurn: ti === turnIndex || rest.status === "running"
-    }));
-
-  return {
+  const snapshot: ActivitySnapshot = {
     runningTools,
     completedTools,
     skills: [...skillSet],
     mcps: [...mcpSet],
     steps: latestSteps,
-    subagents: allSubagents
+    subagents: selectTopSubagents(trackedSubagents, turnIndex)
   };
+
+  return { snapshot, trackedSubagents, subagentById, turnIndex, latestTruncatedStatus };
+}
+
+export function parseTranscriptActivity(
+  text: string,
+  opts: { agentState?: string; knownMcpServers?: readonly string[]; toolsScope?: ToolsScope } = {}
+): ActivitySnapshot {
+  return parseTranscriptActivityInternal(text, opts).snapshot;
+}
+
+function applyTruncatedSwarmStatusFile(
+  truncated: TruncatedStatusRef,
+  conversationId: string,
+  homedir: string | undefined,
+  brainDir: string | undefined,
+  turnIndex: number,
+  trackedSubagents: TrackedSubagent[],
+  subagentById: Map<string, TrackedSubagent>
+): boolean {
+  const base = brainDir || (homedir ? path.join(homedir, ".gemini", "antigravity-cli", "brain") : "");
+  if (!base || !safeConversationId.test(conversationId)) return false;
+  const allowedStepsDir = path.resolve(base, conversationId, ".system_generated", "steps");
+  const resolvedTarget = path.resolve(truncated.filePath);
+  if (
+    !resolvedTarget.startsWith(allowedStepsDir + path.sep) ||
+    path.basename(resolvedTarget) !== "output.txt"
+  ) {
+    return false;
+  }
+  try {
+    const stat = fs.statSync(resolvedTarget);
+    if (!stat.isFile() || stat.size <= 0 || stat.size > maxTruncatedStatusBytes) return false;
+    const raw = fs.readFileSync(resolvedTarget, "utf8");
+    const idx = raw.indexOf("{");
+    if (idx < 0) return false;
+    const parsed = JSON.parse(raw.slice(idx).trim()) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.members)) return false;
+    applySwarmMembersSnapshot(parsed.members, truncated.createdAtMs, turnIndex, trackedSubagents, subagentById);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function collectActivity(conversationId: unknown, opts: CollectActivityOptions = {}): ActivitySnapshot | null {
   const transcriptPath = resolveTranscriptPath(conversationId, opts.homedir, opts.brainDir);
-  if (!transcriptPath) return null;
-  const text = readTailText(transcriptPath, opts.maxBytes ?? defaultMaxBytes);
-  if (!text) return null;
-  const snapshot = parseTranscriptActivity(text, {
+  if (!transcriptPath || typeof conversationId !== "string") return null;
+  const maxBytes = opts.maxBytes ?? defaultMaxBytes;
+  const tail = readTailWithOffset(transcriptPath, maxBytes);
+  if (!tail || !tail.text) return null;
+
+  const parsed = parseTranscriptActivityInternal(tail.text, {
     agentState: opts.agentState,
     knownMcpServers: opts.knownMcpServers,
     toolsScope: opts.toolsScope
   });
+  const snapshot = parsed.snapshot;
+
+  if (parsed.latestTruncatedStatus) {
+    const applied = applyTruncatedSwarmStatusFile(
+      parsed.latestTruncatedStatus,
+      conversationId,
+      opts.homedir ?? os.homedir(),
+      opts.brainDir,
+      parsed.turnIndex,
+      parsed.trackedSubagents,
+      parsed.subagentById
+    );
+    if (applied) {
+      snapshot.subagents = selectTopSubagents(parsed.trackedSubagents, parsed.turnIndex);
+    }
+  }
+
+  if (tail.tailAlignedOffset > 0) {
+    const prefix = readPrefixIndex(
+      transcriptPath,
+      conversationId,
+      tail.tailAlignedOffset,
+      opts.knownMcpServers ?? [],
+      opts.homedir ?? os.homedir(),
+      opts.prefixCacheDir
+    );
+    if (prefix) {
+      if (prefix.skills.length > 0) {
+        snapshot.skills = [...new Set([...prefix.skills, ...snapshot.skills])];
+      }
+      if (prefix.mcps.length > 0) {
+        snapshot.mcps = [...new Set([...prefix.mcps, ...snapshot.mcps])];
+      }
+      for (const sub of snapshot.subagents) {
+        const info = prefix.subagentsByRole[sub.role.toLowerCase()];
+        if (!info) continue;
+        if (!sub.id && info.id) sub.id = info.id;
+        if (!sub.model && info.model) sub.model = info.model;
+        if (sub.startedAtMs === undefined && info.startedAtMs !== undefined) {
+          sub.startedAtMs = info.startedAtMs;
+        }
+      }
+    }
+  }
+
   const normalizedState = typeof opts.agentState === "string" ? opts.agentState.toLowerCase() : "";
   const isIdle = normalizedState === "idle" || normalizedState === "error";
   const toolsScope: ToolsScope = opts.toolsScope ?? "turn";
@@ -986,9 +1623,8 @@ export function collectActivity(conversationId: unknown, opts: CollectActivityOp
     if (!sub.id) continue;
     const subPath = resolveTranscriptPath(sub.id, opts.homedir, opts.brainDir);
     if (!subPath) continue;
-    const subText = readTailText(subPath, subagentMaxBytes);
-    if (!subText) continue;
-    const metrics = extractSubagentMetrics(subText);
+    const metrics = readSubagentMetrics(subPath, sub.startedAtMs === undefined);
+    if (!metrics) continue;
     if (metrics.model) sub.model = metrics.model;
     if (metrics.totalTokens !== undefined) sub.totalTokens = metrics.totalTokens;
     if (sub.startedAtMs === undefined && metrics.startedAtMs !== undefined) {

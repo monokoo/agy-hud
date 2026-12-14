@@ -165,7 +165,7 @@ __export(main_exports, {
 });
 module.exports = __toCommonJS(main_exports);
 var import_node_fs10 = __toESM(require("node:fs"));
-var import_node_os5 = __toESM(require("node:os"));
+var import_node_os6 = __toESM(require("node:os"));
 var import_node_path9 = __toESM(require("node:path"));
 var import_node_child_process3 = require("node:child_process");
 var import_node_crypto = require("node:crypto");
@@ -1185,15 +1185,34 @@ function resolveTitle(input) {
 
 // src/activity.ts
 var import_node_fs7 = __toESM(require("node:fs"));
+var import_node_os3 = __toESM(require("node:os"));
 var import_node_path5 = __toESM(require("node:path"));
 var defaultMaxBytes = 2 * 1024 * 1024;
+var subagentInitialTailBytes = 64 * 1024;
 var subagentMaxBytes = 256 * 1024;
+var subagentHeadBytes = 512;
+var maxTruncatedStatusBytes = 512 * 1024;
+var prefixChunkBytes = 512 * 1024;
+var maxPrefixScanBytes = 24 * 1024 * 1024;
 var maxEnrichedSubagents = 16;
 var maxEnrichedSubagentFiles = 6;
+var createdAtRegex = /"created_at"\s*:\s*"([^"]+)"/;
 function parseIsoMs(raw) {
   if (typeof raw !== "string" || raw.trim() === "") return void 0;
   const ms = Date.parse(raw);
   return Number.isFinite(ms) ? ms : void 0;
+}
+function extractCreatedAtMs(line, head = line.slice(0, 260)) {
+  const m = head.match(createdAtRegex);
+  if (m) return parseIsoMs(m[1]);
+  if (line.length <= head.length) return void 0;
+  const idx = line.indexOf('"created_at"', Math.max(0, head.length - 16));
+  if (idx < 0 || idx > 4096) return void 0;
+  const tailMatch = line.slice(idx, idx + 80).match(createdAtRegex);
+  return tailMatch ? parseIsoMs(tailMatch[1]) : void 0;
+}
+function isGenericError(head) {
+  return /"status"\s*:\s*"ERROR"/.test(head);
 }
 function shortenPathsInText(text) {
   return text.replace(/(?:~|\/[A-Za-z0-9._-]+)(?:\/[A-Za-z0-9._-]+)+/g, (match) => {
@@ -1265,51 +1284,115 @@ function buildSubagentTitle(role, typeName, prompt) {
   const promptTitle = extractConcisePromptTitle(prompt);
   return promptTitle || cleanRole || cleanType || "subagent";
 }
-function extractSubagentMetrics(transcriptText) {
+function extractSubagentMetricsFromTail(transcriptText) {
   let model;
-  let totalTokens = 0;
-  let hasTokens = false;
-  let startedAtMs;
+  let totalTokens;
   let endedAtMs;
-  for (const line of transcriptText.split("\n")) {
+  let firstSeenAtMs;
+  const lines = transcriptText.split("\n");
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i];
     if (line.length < 10) continue;
     const head = line.slice(0, 260);
-    const tsMatch = head.match(/"created_at"\s*:\s*"([^"]+)"/);
-    if (tsMatch) {
-      const ts2 = parseIsoMs(tsMatch[1]);
-      if (ts2 !== void 0) {
-        if (startedAtMs === void 0) startedAtMs = ts2;
-        endedAtMs = ts2;
+    if (endedAtMs === void 0) {
+      const ts = extractCreatedAtMs(line, head);
+      if (ts !== void 0) endedAtMs = ts;
+    }
+    if (totalTokens === void 0 && /"type"\s*:\s*"PLANNER_RESPONSE"/.test(head)) {
+      let entry;
+      try {
+        entry = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (model === void 0 && typeof entry.model === "string" && entry.model.trim() !== "") {
+        model = entry.model.trim();
+      }
+      const pos = (v) => typeof v === "number" && Number.isFinite(v) && v > 0 ? v : 0;
+      const stepTokens = pos(entry.input_tokens) + pos(entry.cache_read_tokens) + pos(entry.output_tokens);
+      if (stepTokens > 0) {
+        totalTokens = stepTokens;
+      }
+      if (endedAtMs === void 0) {
+        const ts = parseIsoMs(entry.created_at);
+        if (ts !== void 0) endedAtMs = ts;
       }
     }
-    if (!/"type"\s*:\s*"PLANNER_RESPONSE"/.test(head)) continue;
-    let entry;
-    try {
-      entry = JSON.parse(line);
-    } catch {
-      continue;
-    }
-    if (typeof entry.model === "string" && entry.model.trim() !== "") {
-      model = entry.model.trim();
-    }
-    const pos = (v) => typeof v === "number" && Number.isFinite(v) && v > 0 ? v : 0;
-    const stepTokens = pos(entry.input_tokens) + pos(entry.cache_read_tokens) + pos(entry.output_tokens);
-    if (stepTokens > 0) {
-      totalTokens += stepTokens;
-      hasTokens = true;
-    }
-    const ts = parseIsoMs(entry.created_at);
-    if (ts !== void 0) {
-      if (startedAtMs === void 0) startedAtMs = ts;
-      endedAtMs = ts;
+    if (endedAtMs !== void 0 && model !== void 0 && totalTokens !== void 0) {
+      break;
     }
   }
-  return {
-    model,
-    totalTokens: hasTokens ? totalTokens : void 0,
-    startedAtMs,
-    endedAtMs
-  };
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (line.length < 10) continue;
+    const ts = extractCreatedAtMs(line);
+    if (ts !== void 0) {
+      firstSeenAtMs = ts;
+      break;
+    }
+  }
+  return { model, totalTokens, endedAtMs, firstSeenAtMs };
+}
+function readSubagentMetrics(filePath, needStart) {
+  let fd;
+  try {
+    fd = import_node_fs7.default.openSync(filePath, "r");
+    const stat = import_node_fs7.default.fstatSync(fd);
+    if (stat.size <= 0) return null;
+    let startedAtMs;
+    if (needStart) {
+      const headLen = Math.min(stat.size, subagentHeadBytes);
+      const headBuf = Buffer.allocUnsafe(headLen);
+      const headRead = import_node_fs7.default.readSync(fd, headBuf, 0, headLen, 0);
+      if (headRead > 0) {
+        const headText = headBuf.toString("utf8", 0, headRead);
+        for (const line of headText.split("\n")) {
+          if (line.length < 10) continue;
+          const ts = extractCreatedAtMs(line);
+          if (ts !== void 0) {
+            startedAtMs = ts;
+            break;
+          }
+        }
+      }
+    }
+    const readTailFromFd = (windowBytes) => {
+      const readSize = Math.min(stat.size, windowBytes);
+      const startOffset = stat.size - readSize;
+      const buf = Buffer.allocUnsafe(readSize);
+      const bytesRead = import_node_fs7.default.readSync(fd, buf, 0, readSize, startOffset);
+      if (bytesRead <= 0) return "";
+      const text = buf.toString("utf8", 0, bytesRead);
+      if (startOffset > 0) {
+        const nl = text.indexOf("\n");
+        return nl >= 0 ? text.slice(nl + 1) : "";
+      }
+      return text;
+    };
+    const initialText = readTailFromFd(subagentInitialTailBytes);
+    let tailMetrics = initialText ? extractSubagentMetricsFromTail(initialText) : {};
+    if ((tailMetrics.model === void 0 || tailMetrics.totalTokens === void 0) && stat.size > subagentInitialTailBytes) {
+      const widerText = readTailFromFd(subagentMaxBytes);
+      if (widerText) {
+        tailMetrics = extractSubagentMetricsFromTail(widerText);
+      }
+    }
+    return {
+      model: tailMetrics.model,
+      totalTokens: tailMetrics.totalTokens,
+      startedAtMs: startedAtMs ?? tailMetrics.firstSeenAtMs,
+      endedAtMs: tailMetrics.endedAtMs
+    };
+  } catch {
+    return null;
+  } finally {
+    if (fd !== void 0) {
+      try {
+        import_node_fs7.default.closeSync(fd);
+      } catch {
+      }
+    }
+  }
 }
 var friendlyToolNames = /* @__PURE__ */ new Map([
   ["run_command", "Bash"],
@@ -1488,6 +1571,52 @@ function extractToolTarget(rawName, args) {
   if (clean === "manage_task") {
     return sanitizeTitleText(stringArg(args, ["Action"]));
   }
+  if (clean === "manage_subagents") {
+    return sanitizeTitleText(stringArg(args, ["Action", "action"]));
+  }
+  if (clean === "read_board") {
+    const seqs = decodeArg(args.seqs);
+    if (Array.isArray(seqs) && seqs.length > 0) {
+      const nums = seqs.filter((n) => typeof n === "number" || typeof n === "string").slice(0, 3).map((n) => `#${String(n).trim()}`);
+      if (nums.length > 0) return sanitizeTitleText(nums.join(","));
+    }
+    const since = decodeArg(args.since);
+    if (typeof since === "number" && Number.isFinite(since)) return `>#${Math.trunc(since)}`;
+    if (typeof since === "string" && since.trim() !== "") return sanitizeTitleText(`>#${since.trim()}`);
+    if (decodeArg(args.status) === true) return "status";
+    return "";
+  }
+  if (clean === "swarm_wait") {
+    const since = decodeArg(args.since);
+    const mentionsOnly = decodeArg(args.mentions_only) === true;
+    let base = "";
+    if (typeof since === "number" && Number.isFinite(since)) base = `>#${Math.trunc(since)}`;
+    else if (typeof since === "string" && since.trim() !== "") base = `>#${since.trim()}`;
+    if (base) return sanitizeTitleText(mentionsOnly ? `${base} @` : base);
+    return mentionsOnly ? "@" : "";
+  }
+  if (clean === "post_message") {
+    const text = stringArg(args, ["text", "Text"]);
+    if (!text) return "";
+    const mentionMatch = text.match(/^(@[A-Za-z0-9._-]+(?:\s+@[A-Za-z0-9._-]+)?)/);
+    if (mentionMatch && mentionMatch[1]) {
+      return sanitizeTitleText(mentionMatch[1]);
+    }
+    const firstLine = sanitizeTitleText(text.split(/\r?\n/)[0] ?? text);
+    return firstLine.length > 24 ? `${firstLine.slice(0, 23)}\u2026` : firstLine;
+  }
+  if (clean === "schedule") {
+    const dur = decodeArg(args.DurationSeconds ?? args.duration_seconds);
+    if (typeof dur === "number" && Number.isFinite(dur) && dur > 0) {
+      const secs = Math.round(dur);
+      if (secs >= 3600 && secs % 3600 === 0) return `${secs / 3600}h`;
+      if (secs >= 60 && secs % 60 === 0) return `${secs / 60}m`;
+      return `${secs}s`;
+    }
+    const cron = stringArg(args, ["CronExpression", "cron_expression"]);
+    if (cron) return sanitizeTitleText(cron);
+    return "";
+  }
   if (clean === "swarm") {
     const action = sanitizeTitleText(stringArg(args, ["action"]));
     const name = sanitizeTitleText(stringArg(args, ["name"]));
@@ -1549,25 +1678,36 @@ function parseUpdateSteps(args) {
     items
   };
 }
-function readTailText(filePath, maxBytes) {
+function readTailWithOffset(filePath, maxBytes) {
   let fd;
   try {
     fd = import_node_fs7.default.openSync(filePath, "r");
     const stat = import_node_fs7.default.fstatSync(fd);
-    if (stat.size <= 0) return "";
+    if (stat.size <= 0) return null;
     const readSize = Math.min(stat.size, maxBytes);
     const startOffset = stat.size - readSize;
-    const buf = Buffer.alloc(readSize);
+    const buf = Buffer.allocUnsafe(readSize);
     const bytesRead = import_node_fs7.default.readSync(fd, buf, 0, readSize, startOffset);
-    if (bytesRead <= 0) return "";
-    const text = buf.toString("utf8", 0, bytesRead);
+    if (bytesRead <= 0) return null;
+    const view = bytesRead === readSize ? buf : buf.subarray(0, bytesRead);
     if (startOffset > 0) {
-      const nl = text.indexOf("\n");
-      return nl >= 0 ? text.slice(nl + 1) : "";
+      const nlByte = view.indexOf(10);
+      if (nlByte < 0) {
+        return { text: "", fileSize: stat.size, tailAlignedOffset: startOffset + bytesRead };
+      }
+      return {
+        text: view.toString("utf8", nlByte + 1),
+        fileSize: stat.size,
+        tailAlignedOffset: startOffset + nlByte + 1
+      };
     }
-    return text;
+    return {
+      text: view.toString("utf8"),
+      fileSize: stat.size,
+      tailAlignedOffset: 0
+    };
   } catch {
-    return "";
+    return null;
   } finally {
     if (fd !== void 0) {
       try {
@@ -1576,6 +1716,174 @@ function readTailText(filePath, maxBytes) {
       }
     }
   }
+}
+function defaultPrefixCacheDir(homedir = import_node_os3.default.homedir()) {
+  const xdg = process.env.XDG_CACHE_HOME;
+  if (xdg && import_node_path5.default.isAbsolute(xdg)) {
+    return import_node_path5.default.join(xdg, "agy-hud", "activity-index");
+  }
+  return homedir ? import_node_path5.default.join(homedir, ".cache", "agy-hud", "activity-index") : "";
+}
+function loadPrefixCache(cachePath) {
+  try {
+    const parsed = JSON.parse(import_node_fs7.default.readFileSync(cachePath, "utf8"));
+    if (parsed && parsed.v === 1 && typeof parsed.offset === "number" && Number.isFinite(parsed.offset) && parsed.offset >= 0 && Array.isArray(parsed.skills) && Array.isArray(parsed.mcps) && parsed.subagentsByRole && typeof parsed.subagentsByRole === "object") {
+      return {
+        v: 1,
+        offset: Math.trunc(parsed.offset),
+        skills: parsed.skills.filter((s) => typeof s === "string"),
+        mcps: parsed.mcps.filter((s) => typeof s === "string"),
+        subagentsByRole: parsed.subagentsByRole
+      };
+    }
+  } catch {
+  }
+  return null;
+}
+function savePrefixCache(cachePath, data) {
+  try {
+    import_node_fs7.default.mkdirSync(import_node_path5.default.dirname(cachePath), { recursive: true, mode: 448 });
+    const tmpPath = `${cachePath}.${process.pid}.tmp`;
+    import_node_fs7.default.writeFileSync(tmpPath, JSON.stringify(data), { encoding: "utf8", mode: 384 });
+    import_node_fs7.default.renameSync(tmpPath, cachePath);
+  } catch {
+  }
+}
+var prefixNeedles = [
+  Buffer.from("SKILL.md"),
+  Buffer.from("conversation_id"),
+  Buffer.from("mcp_"),
+  Buffer.from("_resource")
+];
+function extractPrefixLineMetadata(line, knownServers, skillSet, mcpSet, subagentsByRole) {
+  if (line.length < 10) return;
+  const head = line.slice(0, 260);
+  if (/"type"\s*:\s*"PLANNER_RESPONSE"/.test(head)) {
+    if (!line.includes('"tool_calls"')) return;
+    let entry;
+    try {
+      entry = JSON.parse(line);
+    } catch {
+      return;
+    }
+    if (!Array.isArray(entry.tool_calls)) return;
+    for (const item of entry.tool_calls) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const tc = item;
+      const rawName = typeof tc.name === "string" ? tc.name.replace(/^default_api:/, "") : "";
+      if (!rawName) continue;
+      const skill = extractSkillFromToolCall(rawName, tc.args);
+      if (skill) skillSet.add(skill);
+      const mcp = extractMcpServer(rawName, knownServers, tc.args);
+      if (mcp) mcpSet.add(mcp);
+    }
+    return;
+  }
+  if (/"type"\s*:\s*"GENERIC"/.test(head) && !isGenericError(head) && line.length < 65536 && line.includes("conversation_id") && (line.includes('\\"status\\":\\"added\\"') || line.includes('\\"status\\": \\"added\\"'))) {
+    const parsed = parseGenericJsonContent(line);
+    if (!parsed || parsed.obj.status !== "added") return;
+    const entries = Array.isArray(parsed.obj.workers) ? parsed.obj.workers.filter((w) => Boolean(w && typeof w === "object")) : Array.isArray(parsed.obj.members) ? parsed.obj.members.filter((w) => Boolean(w && typeof w === "object")) : [parsed.obj];
+    for (const rec of entries) {
+      const workerName = sanitizeTitleText(typeof rec.name === "string" ? rec.name : "");
+      const convId = typeof rec.conversation_id === "string" ? rec.conversation_id.trim() : "";
+      const modelVal = sanitizeTitleText(
+        typeof rec.model_display_name === "string" && rec.model_display_name || (typeof rec.model === "string" ? rec.model : "")
+      );
+      if (!workerName) continue;
+      const key = workerName.toLowerCase();
+      const prev = subagentsByRole[key] ?? {};
+      subagentsByRole[key] = {
+        id: convId && safeConversationId.test(convId) ? convId : prev.id,
+        model: modelVal && modelVal.toLowerCase() !== "inherit" ? modelVal : prev.model,
+        startedAtMs: parsed.createdAtMs ?? prev.startedAtMs
+      };
+    }
+  }
+}
+function readPrefixIndex(transcriptPath, conversationId, prefixEnd, knownServers, homedir, prefixCacheDirOpt) {
+  if (prefixEnd <= 0) return null;
+  const cacheDir = prefixCacheDirOpt !== void 0 ? prefixCacheDirOpt : defaultPrefixCacheDir(homedir);
+  const cachePath = cacheDir && safeConversationId.test(conversationId) ? import_node_path5.default.join(cacheDir, `${conversationId}.json`) : "";
+  const cached = cachePath ? loadPrefixCache(cachePath) : null;
+  const canReuse = cached !== null && cached.offset <= prefixEnd;
+  const skillSet = new Set(canReuse ? cached.skills : []);
+  const mcpSet = new Set(canReuse ? cached.mcps : []);
+  const subagentsByRole = canReuse ? { ...cached.subagentsByRole } : {};
+  let scanStart = canReuse ? cached.offset : 0;
+  if (prefixEnd - scanStart > maxPrefixScanBytes) {
+    scanStart = prefixEnd - maxPrefixScanBytes;
+  }
+  if (scanStart < prefixEnd) {
+    let fd;
+    try {
+      fd = import_node_fs7.default.openSync(transcriptPath, "r");
+      const buf = Buffer.allocUnsafe(prefixChunkBytes);
+      let pos = scanStart;
+      if (pos > 0 && !canReuse) {
+        const alignLen = Math.min(64 * 1024, prefixEnd - pos);
+        const alignRead = import_node_fs7.default.readSync(fd, buf, 0, alignLen, pos);
+        const firstNl = alignRead > 0 ? buf.subarray(0, alignRead).indexOf(10) : -1;
+        if (firstNl >= 0) pos += firstNl + 1;
+      }
+      while (pos < prefixEnd) {
+        const remaining = prefixEnd - pos;
+        const toRead = Math.min(prefixChunkBytes, remaining);
+        const bytesRead = import_node_fs7.default.readSync(fd, buf, 0, toRead, pos);
+        if (bytesRead <= 0) break;
+        const view = bytesRead === prefixChunkBytes ? buf : buf.subarray(0, bytesRead);
+        let effectiveEnd = bytesRead;
+        if (pos + bytesRead < prefixEnd) {
+          const lastNl = view.lastIndexOf(10);
+          if (lastNl >= 0) {
+            effectiveEnd = lastNl + 1;
+          }
+        }
+        const slice = effectiveEnd === bytesRead ? view : view.subarray(0, effectiveEnd);
+        const seenLineStarts = /* @__PURE__ */ new Set();
+        for (const needle of prefixNeedles) {
+          let hit = slice.indexOf(needle);
+          while (hit >= 0) {
+            const lineStart = slice.lastIndexOf(10, hit) + 1;
+            if (!seenLineStarts.has(lineStart)) {
+              seenLineStarts.add(lineStart);
+              const nextNl = slice.indexOf(10, hit);
+              const lineEnd = nextNl >= 0 ? nextNl : slice.length;
+              if (lineEnd > lineStart && lineEnd - lineStart < 256 * 1024) {
+                extractPrefixLineMetadata(
+                  slice.toString("utf8", lineStart, lineEnd),
+                  knownServers,
+                  skillSet,
+                  mcpSet,
+                  subagentsByRole
+                );
+              }
+            }
+            hit = slice.indexOf(needle, hit + needle.length);
+          }
+        }
+        pos += effectiveEnd;
+      }
+    } catch {
+    } finally {
+      if (fd !== void 0) {
+        try {
+          import_node_fs7.default.closeSync(fd);
+        } catch {
+        }
+      }
+    }
+  }
+  const nextIndex = {
+    v: 1,
+    offset: prefixEnd,
+    skills: [...skillSet],
+    mcps: [...mcpSet],
+    subagentsByRole
+  };
+  if (cachePath && (!canReuse || cached.offset !== prefixEnd)) {
+    savePrefixCache(cachePath, nextIndex);
+  }
+  return nextIndex;
 }
 function parseGenericJsonContent(line) {
   let entry;
@@ -1598,7 +1906,80 @@ function parseGenericJsonContent(line) {
     return null;
   }
 }
-function parseTranscriptActivity(text, opts = {}) {
+function extractTruncatedOutputPath(line) {
+  const m = line.match(/file:\/\/([^\s\\"]+?output\.txt)/);
+  if (!m || !m[1]) return "";
+  try {
+    return decodeURIComponent(m[1]);
+  } catch {
+    return m[1];
+  }
+}
+function applySwarmMembersSnapshot(members, createdAtMs, turnIndex, trackedSubagents, subagentById) {
+  for (const item of members) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item;
+    const memberName = sanitizeTitleText(typeof rec.name === "string" ? rec.name : "");
+    if (!memberName || memberName.toLowerCase() === "coordinator") continue;
+    const stateStr = typeof rec.state === "string" ? rec.state.trim().toLowerCase() : "";
+    const isKilled = stateStr === "killed" || rec.killed === true;
+    const mappedStatus = stateStr === "working" || stateStr === "running" ? "running" : stateStr === "failed" || stateStr === "error" ? "failed" : "completed";
+    const modelVal = sanitizeTitleText(
+      typeof rec.model_display_name === "string" && rec.model_display_name || (typeof rec.model === "string" ? rec.model : "")
+    );
+    const convId = typeof rec.conversation_id === "string" ? rec.conversation_id.trim() : "";
+    const targetKey = memberName.toLowerCase();
+    let targetSub = [...trackedSubagents].reverse().find(
+      (s) => s.typeName === "swarm" && s.role.toLowerCase() === targetKey
+    );
+    if (!targetSub) {
+      if (isKilled) continue;
+      targetSub = {
+        role: memberName,
+        typeName: "swarm",
+        title: memberName,
+        status: mappedStatus,
+        turnIndex
+      };
+      trackedSubagents.push(targetSub);
+    } else {
+      targetSub.status = mappedStatus;
+      if (mappedStatus === "completed" && targetSub.endedAtMs === void 0 && createdAtMs !== void 0) {
+        targetSub.endedAtMs = createdAtMs;
+      }
+    }
+    if (modelVal && modelVal.toLowerCase() !== "inherit") {
+      targetSub.model = modelVal;
+    }
+    if (convId && !targetSub.id && safeConversationId.test(convId)) {
+      targetSub.id = convId;
+      subagentById.set(convId, targetSub);
+    }
+  }
+}
+function selectTopSubagents(trackedSubagents, turnIndex) {
+  let chosen;
+  if (trackedSubagents.length <= maxEnrichedSubagents) {
+    chosen = trackedSubagents;
+  } else {
+    const keepIndices = /* @__PURE__ */ new Set();
+    for (let i = trackedSubagents.length - 1; i >= 0 && keepIndices.size < maxEnrichedSubagents; i -= 1) {
+      const st = trackedSubagents[i].status;
+      if (st === "running" || st === "failed") {
+        keepIndices.add(i);
+      }
+    }
+    for (let i = trackedSubagents.length - 1; i >= 0 && keepIndices.size < maxEnrichedSubagents; i -= 1) {
+      keepIndices.add(i);
+    }
+    chosen = [...keepIndices].sort((a, b) => a - b).map((i) => trackedSubagents[i]);
+  }
+  return chosen.map(({ turnIndex: ti, ...rest }) => ({
+    ...rest,
+    inCurrentTurn: ti === turnIndex || rest.status === "running"
+  }));
+}
+function parseTranscriptActivityInternal(text, opts = {}) {
   const knownServers = opts.knownMcpServers ?? [];
   const toolsScope = opts.toolsScope ?? "turn";
   const counts = /* @__PURE__ */ new Map();
@@ -1609,6 +1990,7 @@ function parseTranscriptActivity(text, opts = {}) {
   let turnIndex = 0;
   const trackedSubagents = [];
   const subagentById = /* @__PURE__ */ new Map();
+  let latestTruncatedStatus = null;
   const resetFinishedSteps = () => {
     if (latestSteps !== null && latestSteps.done >= latestSteps.total) {
       latestSteps = null;
@@ -1616,6 +1998,18 @@ function parseTranscriptActivity(text, opts = {}) {
   };
   let pendingBatch = [];
   let completedInBatch = 0;
+  const removeTrackedSubagents = (targets) => {
+    const targetSet = new Set(targets);
+    for (let i = trackedSubagents.length - 1; i >= 0; i -= 1) {
+      if (targetSet.has(trackedSubagents[i])) {
+        const removed = trackedSubagents[i];
+        if (removed.id && subagentById.get(removed.id) === removed) {
+          subagentById.delete(removed.id);
+        }
+        trackedSubagents.splice(i, 1);
+      }
+    }
+  };
   const recordCompleted = (tc) => {
     const rawName = typeof tc.name === "string" ? tc.name.replace(/^default_api:/, "") : "";
     if (!rawName || rawName === "update_steps") return;
@@ -1626,11 +2020,11 @@ function parseTranscriptActivity(text, opts = {}) {
   };
   const inspectMetadata = (tc, createdAtMs) => {
     const rawName = typeof tc.name === "string" ? tc.name.replace(/^default_api:/, "") : "";
-    if (!rawName) return void 0;
+    if (!rawName) return {};
     if (rawName === "update_steps") {
       const parsed = parseUpdateSteps(tc.args);
       if (parsed) latestSteps = parsed;
-      return void 0;
+      return {};
     }
     const skill = extractSkillFromToolCall(rawName, tc.args);
     if (skill) skillSet.add(skill);
@@ -1652,7 +2046,7 @@ function parseTranscriptActivity(text, opts = {}) {
         turnIndex
       };
       trackedSubagents.push(sub);
-      return sub;
+      return { subagents: [sub] };
     }
     if (rawName === "manage_subagents") {
       const action = stringArg(tc.args, ["Action", "action"]);
@@ -1676,7 +2070,7 @@ function parseTranscriptActivity(text, opts = {}) {
           }
         }
       }
-      return void 0;
+      return {};
     }
     if (rawName === "swarm" && stringArg(tc.args, ["action"]) === "kill") {
       const name = sanitizeTitleText(stringArg(tc.args, ["name"])).toLowerCase();
@@ -1690,7 +2084,7 @@ function parseTranscriptActivity(text, opts = {}) {
           }
         }
       }
-      return void 0;
+      return {};
     }
     if (rawName === "swarm" && stringArg(tc.args, ["action"]) === "model") {
       const name = sanitizeTitleText(stringArg(tc.args, ["name"])).toLowerCase();
@@ -1699,12 +2093,13 @@ function parseTranscriptActivity(text, opts = {}) {
         for (let i = trackedSubagents.length - 1; i >= 0; i -= 1) {
           const sub = trackedSubagents[i];
           if (sub.typeName === "swarm" && sub.role.toLowerCase() === name) {
+            const prevModel = sub.model;
             sub.model = nextModel;
-            break;
+            return { modelRevert: { sub, prevModel } };
           }
         }
       }
-      return void 0;
+      return {};
     }
     if (rawName === "swarm" && stringArg(tc.args, ["action"]) === "add") {
       const baseName = sanitizeTitleText(stringArg(tc.args, ["name"]) || "worker");
@@ -1714,7 +2109,7 @@ function parseTranscriptActivity(text, opts = {}) {
       const rawN = decodeArg(tc.args?.n);
       const shardCount = Array.isArray(decodedTasks) && decodedTasks.length > 0 ? Math.min(decodedTasks.length, 32) : typeof rawN === "number" && Number.isFinite(rawN) && rawN > 1 ? Math.min(Math.trunc(rawN), 32) : 0;
       if (shardCount > 0) {
-        let firstSub;
+        const created = [];
         for (let i = 0; i < shardCount; i += 1) {
           const shardName = `${baseName}-${i + 1}`;
           const taskSlice = Array.isArray(decodedTasks) && typeof decodedTasks[i] === "string" ? decodedTasks[i] : brief;
@@ -1729,9 +2124,9 @@ function parseTranscriptActivity(text, opts = {}) {
             turnIndex
           };
           trackedSubagents.push(sub2);
-          if (!firstSub) firstSub = sub2;
+          created.push(sub2);
         }
-        return firstSub;
+        return { subagents: created };
       }
       const sub = {
         role: baseName,
@@ -1744,9 +2139,37 @@ function parseTranscriptActivity(text, opts = {}) {
         turnIndex
       };
       trackedSubagents.push(sub);
-      return sub;
+      return { subagents: [sub] };
     }
-    return void 0;
+    return {};
+  };
+  const rollbackFailedPendingSlot = (line, slot) => {
+    if (pendingBatch.length > 1) {
+      for (const candidate of pendingBatch) {
+        if (candidate.subagents && candidate.subagents.some((s) => !s.id && line.includes(s.role))) {
+          removeTrackedSubagents(candidate.subagents);
+          candidate.subagents = void 0;
+          return;
+        }
+        if (candidate.modelRevert && line.includes(candidate.modelRevert.sub.role)) {
+          candidate.modelRevert.sub.model = candidate.modelRevert.prevModel;
+          candidate.modelRevert = void 0;
+          return;
+        }
+      }
+    }
+    if (!slot) return;
+    if (slot.subagents && slot.subagents.length > 0) {
+      const looksUnrelated = pendingBatch.length > 1 && (line.includes("no edits were applied") || line.includes("Command exited"));
+      if (!looksUnrelated && slot.subagents.every((s) => !s.id)) {
+        removeTrackedSubagents(slot.subagents);
+        slot.subagents = void 0;
+      }
+    }
+    if (slot.modelRevert) {
+      slot.modelRevert.sub.model = slot.modelRevert.prevModel;
+      slot.modelRevert = void 0;
+    }
   };
   const flushPendingAsCompleted = () => {
     for (let i = completedInBatch; i < pendingBatch.length; i += 1) {
@@ -1759,15 +2182,18 @@ function parseTranscriptActivity(text, opts = {}) {
     if (line.length < 10) continue;
     const head = line.slice(0, 260);
     if (/"type"\s*:\s*"GENERIC"/.test(head)) {
-      if (line.includes("conversationId") && line.includes("Created the following subagent")) {
+      const slot = completedInBatch < pendingBatch.length ? pendingBatch[completedInBatch] : void 0;
+      if (isGenericError(head)) {
+        rollbackFailedPendingSlot(line, slot);
+      } else if (line.includes("conversationId") && line.includes("Created the following subagent")) {
         const idMatch = line.match(/conversationId\\*"\s*:\s*\\*"([0-9A-Za-z_-]{1,128})/);
         if (idMatch && idMatch[1]) {
-          const targetSub = pendingBatch.find((slot) => slot.subagent && !slot.subagent.id)?.subagent ?? [...trackedSubagents].reverse().find((s) => !s.id && s.typeName !== "swarm");
+          const pendingSub = pendingBatch.flatMap((s) => s.subagents ?? []).find((s) => !s.id && s.typeName !== "swarm");
+          const targetSub = pendingSub ?? [...trackedSubagents].reverse().find((s) => !s.id && s.typeName !== "swarm");
           if (targetSub) {
             targetSub.id = idMatch[1];
             subagentById.set(idMatch[1], targetSub);
-            const tsMatch = head.match(/"created_at"\s*:\s*"([^"]+)"/);
-            const ts = tsMatch ? parseIsoMs(tsMatch[1]) : void 0;
+            const ts = extractCreatedAtMs(line, head);
             if (ts !== void 0) {
               targetSub.startedAtMs = ts;
             }
@@ -1804,7 +2230,7 @@ function parseTranscriptActivity(text, opts = {}) {
               };
               trackedSubagents.push(targetSub);
             }
-            if (convId && /^[0-9A-Za-z_-]{1,128}$/.test(convId)) {
+            if (convId && safeConversationId.test(convId)) {
               targetSub.id = convId;
               subagentById.set(convId, targetSub);
             }
@@ -1816,51 +2242,39 @@ function parseTranscriptActivity(text, opts = {}) {
             }
           }
         }
-      } else if (line.length < 65536 && line.includes('\\"members\\"') && line.includes('\\"board\\"')) {
+      } else if (line.length < 32768 && (line.includes('\\"status\\":\\"switched\\"') || line.includes('\\"status\\": \\"switched\\"'))) {
         const parsed = parseGenericJsonContent(line);
-        if (parsed && Array.isArray(parsed.obj.members)) {
-          for (const item of parsed.obj.members) {
-            if (!item || typeof item !== "object") continue;
-            const rec = item;
-            const memberName = sanitizeTitleText(typeof rec.name === "string" ? rec.name : "");
-            if (!memberName || memberName.toLowerCase() === "coordinator") continue;
-            const stateStr = typeof rec.state === "string" ? rec.state.trim().toLowerCase() : "";
-            const mappedStatus = stateStr === "working" || stateStr === "running" ? "running" : stateStr === "failed" || stateStr === "error" ? "failed" : "completed";
-            const modelVal = sanitizeTitleText(
-              typeof rec.model_display_name === "string" && rec.model_display_name || (typeof rec.model === "string" ? rec.model : "")
-            );
-            const convId = typeof rec.conversation_id === "string" ? rec.conversation_id.trim() : "";
-            const targetKey = memberName.toLowerCase();
-            let targetSub = [...trackedSubagents].reverse().find(
+        if (parsed && parsed.obj.status === "switched") {
+          const workerName = sanitizeTitleText(typeof parsed.obj.name === "string" ? parsed.obj.name : "");
+          const modelVal = sanitizeTitleText(
+            typeof parsed.obj.model_display_name === "string" && parsed.obj.model_display_name || (typeof parsed.obj.model === "string" ? parsed.obj.model : "")
+          );
+          if (workerName && modelVal && modelVal.toLowerCase() !== "inherit") {
+            const targetKey = workerName.toLowerCase();
+            const targetSub = [...trackedSubagents].reverse().find(
               (s) => s.typeName === "swarm" && s.role.toLowerCase() === targetKey
             );
-            if (!targetSub) {
-              targetSub = {
-                role: memberName,
-                typeName: "swarm",
-                title: memberName,
-                status: mappedStatus,
-                turnIndex
-              };
-              trackedSubagents.push(targetSub);
-            } else {
-              targetSub.status = mappedStatus;
-              if (mappedStatus === "completed" && targetSub.endedAtMs === void 0 && parsed.createdAtMs !== void 0) {
-                targetSub.endedAtMs = parsed.createdAtMs;
-              }
-            }
-            if (modelVal && modelVal.toLowerCase() !== "inherit") {
+            if (targetSub) {
               targetSub.model = modelVal;
-            }
-            if (convId && !targetSub.id && /^[0-9A-Za-z_-]{1,128}$/.test(convId)) {
-              targetSub.id = convId;
-              subagentById.set(convId, targetSub);
             }
           }
         }
+      } else if (line.includes("The tool's output was truncated") && line.includes("output.txt") && (slot && typeof slot.tc.name === "string" && slot.tc.name.replace(/^default_api:/, "") === "swarm" && stringArg(slot.tc.args, ["action"]) === "status" || line.includes('\\"board\\"') && line.includes('\\"members\\"'))) {
+        const outputPath = extractTruncatedOutputPath(line);
+        if (outputPath) {
+          latestTruncatedStatus = {
+            filePath: outputPath,
+            createdAtMs: extractCreatedAtMs(line, head)
+          };
+        }
+      } else if (line.length < 65536 && line.includes('\\"members\\"') && line.includes('\\"board\\"')) {
+        const parsed = parseGenericJsonContent(line);
+        if (parsed && Array.isArray(parsed.obj.members)) {
+          applySwarmMembersSnapshot(parsed.obj.members, parsed.createdAtMs, turnIndex, trackedSubagents, subagentById);
+          latestTruncatedStatus = null;
+        }
       }
-      if (completedInBatch < pendingBatch.length) {
-        const slot = pendingBatch[completedInBatch];
+      if (slot) {
         recordCompleted(slot.tc);
         completedInBatch += 1;
       }
@@ -1874,8 +2288,7 @@ function parseTranscriptActivity(text, opts = {}) {
           if (sub) {
             sub.status = "completed";
             const msgTs = line.match(/timestamp=([^\s\\\]"]+)/);
-            const headTs = head.match(/"created_at"\s*:\s*"([^"]+)"/);
-            sub.endedAtMs = parseIsoMs(msgTs?.[1]) ?? parseIsoMs(headTs?.[1]);
+            sub.endedAtMs = parseIsoMs(msgTs?.[1]) ?? extractCreatedAtMs(line, head);
           }
         }
       }
@@ -1911,8 +2324,8 @@ function parseTranscriptActivity(text, opts = {}) {
     for (const item of entry.tool_calls) {
       if (item === null || typeof item !== "object" || Array.isArray(item)) continue;
       const tc = item;
-      const subagent = inspectMetadata(tc, createdAtMs);
-      batch.push({ tc, subagent });
+      const meta = inspectMetadata(tc, createdAtMs);
+      batch.push({ tc, subagents: meta.subagents, modelRevert: meta.modelRevert });
     }
     pendingBatch = batch;
     completedInBatch = 0;
@@ -1936,29 +2349,91 @@ function parseTranscriptActivity(text, opts = {}) {
     }
   }
   const completedTools = [...counts.entries()].sort((a, b) => b[1].count - a[1].count || b[1].lastOrder - a[1].lastOrder).map(([name, info]) => ({ name, count: info.count }));
-  const allSubagents = trackedSubagents.slice(-maxEnrichedSubagents).map(({ turnIndex: ti, ...rest }) => ({
-    ...rest,
-    inCurrentTurn: ti === turnIndex || rest.status === "running"
-  }));
-  return {
+  const snapshot = {
     runningTools,
     completedTools,
     skills: [...skillSet],
     mcps: [...mcpSet],
     steps: latestSteps,
-    subagents: allSubagents
+    subagents: selectTopSubagents(trackedSubagents, turnIndex)
   };
+  return { snapshot, trackedSubagents, subagentById, turnIndex, latestTruncatedStatus };
+}
+function applyTruncatedSwarmStatusFile(truncated, conversationId, homedir, brainDir, turnIndex, trackedSubagents, subagentById) {
+  const base = brainDir || (homedir ? import_node_path5.default.join(homedir, ".gemini", "antigravity-cli", "brain") : "");
+  if (!base || !safeConversationId.test(conversationId)) return false;
+  const allowedStepsDir = import_node_path5.default.resolve(base, conversationId, ".system_generated", "steps");
+  const resolvedTarget = import_node_path5.default.resolve(truncated.filePath);
+  if (!resolvedTarget.startsWith(allowedStepsDir + import_node_path5.default.sep) || import_node_path5.default.basename(resolvedTarget) !== "output.txt") {
+    return false;
+  }
+  try {
+    const stat = import_node_fs7.default.statSync(resolvedTarget);
+    if (!stat.isFile() || stat.size <= 0 || stat.size > maxTruncatedStatusBytes) return false;
+    const raw = import_node_fs7.default.readFileSync(resolvedTarget, "utf8");
+    const idx = raw.indexOf("{");
+    if (idx < 0) return false;
+    const parsed = JSON.parse(raw.slice(idx).trim());
+    if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.members)) return false;
+    applySwarmMembersSnapshot(parsed.members, truncated.createdAtMs, turnIndex, trackedSubagents, subagentById);
+    return true;
+  } catch {
+    return false;
+  }
 }
 function collectActivity(conversationId, opts = {}) {
   const transcriptPath = resolveTranscriptPath(conversationId, opts.homedir, opts.brainDir);
-  if (!transcriptPath) return null;
-  const text = readTailText(transcriptPath, opts.maxBytes ?? defaultMaxBytes);
-  if (!text) return null;
-  const snapshot = parseTranscriptActivity(text, {
+  if (!transcriptPath || typeof conversationId !== "string") return null;
+  const maxBytes = opts.maxBytes ?? defaultMaxBytes;
+  const tail = readTailWithOffset(transcriptPath, maxBytes);
+  if (!tail || !tail.text) return null;
+  const parsed = parseTranscriptActivityInternal(tail.text, {
     agentState: opts.agentState,
     knownMcpServers: opts.knownMcpServers,
     toolsScope: opts.toolsScope
   });
+  const snapshot = parsed.snapshot;
+  if (parsed.latestTruncatedStatus) {
+    const applied = applyTruncatedSwarmStatusFile(
+      parsed.latestTruncatedStatus,
+      conversationId,
+      opts.homedir ?? import_node_os3.default.homedir(),
+      opts.brainDir,
+      parsed.turnIndex,
+      parsed.trackedSubagents,
+      parsed.subagentById
+    );
+    if (applied) {
+      snapshot.subagents = selectTopSubagents(parsed.trackedSubagents, parsed.turnIndex);
+    }
+  }
+  if (tail.tailAlignedOffset > 0) {
+    const prefix = readPrefixIndex(
+      transcriptPath,
+      conversationId,
+      tail.tailAlignedOffset,
+      opts.knownMcpServers ?? [],
+      opts.homedir ?? import_node_os3.default.homedir(),
+      opts.prefixCacheDir
+    );
+    if (prefix) {
+      if (prefix.skills.length > 0) {
+        snapshot.skills = [.../* @__PURE__ */ new Set([...prefix.skills, ...snapshot.skills])];
+      }
+      if (prefix.mcps.length > 0) {
+        snapshot.mcps = [.../* @__PURE__ */ new Set([...prefix.mcps, ...snapshot.mcps])];
+      }
+      for (const sub of snapshot.subagents) {
+        const info = prefix.subagentsByRole[sub.role.toLowerCase()];
+        if (!info) continue;
+        if (!sub.id && info.id) sub.id = info.id;
+        if (!sub.model && info.model) sub.model = info.model;
+        if (sub.startedAtMs === void 0 && info.startedAtMs !== void 0) {
+          sub.startedAtMs = info.startedAtMs;
+        }
+      }
+    }
+  }
   const normalizedState = typeof opts.agentState === "string" ? opts.agentState.toLowerCase() : "";
   const isIdle = normalizedState === "idle" || normalizedState === "error";
   const toolsScope = opts.toolsScope ?? "turn";
@@ -1976,9 +2451,8 @@ function collectActivity(conversationId, opts = {}) {
     if (!sub.id) continue;
     const subPath = resolveTranscriptPath(sub.id, opts.homedir, opts.brainDir);
     if (!subPath) continue;
-    const subText = readTailText(subPath, subagentMaxBytes);
-    if (!subText) continue;
-    const metrics = extractSubagentMetrics(subText);
+    const metrics = readSubagentMetrics(subPath, sub.startedAtMs === void 0);
+    if (!metrics) continue;
     if (metrics.model) sub.model = metrics.model;
     if (metrics.totalTokens !== void 0) sub.totalTokens = metrics.totalTokens;
     if (sub.startedAtMs === void 0 && metrics.startedAtMs !== void 0) {
@@ -3356,7 +3830,7 @@ function title(raw) {
 
 // src/tokenMetrics.ts
 var import_node_fs8 = __toESM(require("node:fs"));
-var import_node_os3 = __toESM(require("node:os"));
+var import_node_os4 = __toESM(require("node:os"));
 var import_node_path7 = __toESM(require("node:path"));
 var import_node_url = require("node:url");
 var safeConversationId2 = /^[0-9A-Za-z_-]{1,128}$/;
@@ -3383,7 +3857,7 @@ function defaultLoadSqlite() {
   }
   return cachedSqlite;
 }
-function resolveConversationDbPath(id, homedir = import_node_os3.default.homedir(), conversationsDir) {
+function resolveConversationDbPath(id, homedir = import_node_os4.default.homedir(), conversationsDir) {
   if (typeof id !== "string" || !safeConversationId2.test(id)) return null;
   const dir = conversationsDir || (homedir ? import_node_path7.default.join(homedir, ".gemini", "antigravity-cli", "conversations") : "");
   return dir ? import_node_path7.default.join(dir, `${id}.db`) : null;
@@ -3572,7 +4046,7 @@ var safeNonNeg = (v) => v >= 0n && v <= BigInt(Number.MAX_SAFE_INTEGER) ? Number
 
 // src/workspaceEnv.ts
 var import_node_fs9 = __toESM(require("node:fs"));
-var import_node_os4 = __toESM(require("node:os"));
+var import_node_os5 = __toESM(require("node:os"));
 var import_node_path8 = __toESM(require("node:path"));
 var ruleFilenames = ["AGENTS.md", "GEMINI.md", "CLAUDE.md"];
 var agentDirNames = [".agents", ".agent", "_agents", "_agent"];
@@ -3663,7 +4137,7 @@ function walkAncestors(startDir, stopDir, maxLevels) {
   return dirs;
 }
 function collectWorkspaceEnv(opts = {}) {
-  const homedir = opts.homedir ?? import_node_os4.default.homedir();
+  const homedir = opts.homedir ?? import_node_os5.default.homedir();
   const maxLevels = opts.maxLevels ?? 12;
   const seenRulePaths = /* @__PURE__ */ new Set();
   const ruleKindCounts = /* @__PURE__ */ new Map();
@@ -4236,7 +4710,7 @@ function configPaths() {
   if (xdg) {
     paths.push(import_node_path9.default.join(xdg, "agy-hud", "config.json"));
   }
-  const home = import_node_os5.default.homedir();
+  const home = import_node_os6.default.homedir();
   if (home) {
     paths.push(import_node_path9.default.join(home, ".config", "agy-hud", "config.json"));
   }
@@ -4251,7 +4725,7 @@ function userConfigPath() {
   if (xdg) {
     return import_node_path9.default.join(xdg, "agy-hud", "config.json");
   }
-  const home = import_node_os5.default.homedir();
+  const home = import_node_os6.default.homedir();
   if (home) {
     return import_node_path9.default.join(home, ".config", "agy-hud", "config.json");
   }
@@ -4266,14 +4740,14 @@ function quotaCacheWritePath() {
   if (xdg && import_node_path9.default.isAbsolute(xdg)) {
     return import_node_path9.default.join(xdg, "agy-hud", "quota_cache.json");
   }
-  const home = import_node_os5.default.homedir();
+  const home = import_node_os6.default.homedir();
   if (!home) {
     return "";
   }
   return import_node_path9.default.join(home, ".cache", "agy-hud", "quota_cache.json");
 }
 function legacyQuotaCachePath() {
-  const home = import_node_os5.default.homedir();
+  const home = import_node_os6.default.homedir();
   if (!home) {
     return "";
   }
@@ -4372,7 +4846,7 @@ function fcList() {
 function agyPluginList() {
   try {
     return (0, import_node_child_process3.execFileSync)("agy", ["plugin", "list", "--json"], {
-      cwd: import_node_os5.default.tmpdir(),
+      cwd: import_node_os6.default.tmpdir(),
       windowsHide: true,
       encoding: "utf8",
       timeout: 5e3,
@@ -4390,7 +4864,7 @@ function doctorDepsFromEnv() {
     bunVersion: process.versions.bun,
     platform: process.platform,
     env: process.env,
-    homedir: import_node_os5.default.homedir(),
+    homedir: import_node_os6.default.homedir(),
     configPaths: configPaths(),
     userConfigPath: userConfigPath(),
     pluginConfigPaths: pluginConfigPaths(),
