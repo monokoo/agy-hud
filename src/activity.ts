@@ -288,6 +288,24 @@ const friendlyToolNames = new Map<string, string>([
 
 const skillPathRegex = /(?:^|[/\\])skills[/\\]([^/\\]+)[/\\]SKILL\.md$/i;
 
+const truncatedMarkerRegex = /\r?\n<truncated \d+ bytes>\s*$/;
+const validJsonStringPrefix = /^((?:[^"\\\u0000-\u001f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*)/;
+
+function decodeTruncatedJsonString(trimmed: string): string | null {
+  if (!trimmed.startsWith('"')) return null;
+  const hasMarker = truncatedMarkerRegex.test(trimmed);
+  const body = (hasMarker ? trimmed.replace(truncatedMarkerRegex, "") : trimmed).slice(1);
+  if (!hasMarker && body.endsWith('"')) return null;
+  const match = body.match(validJsonStringPrefix);
+  if (!match || match[1].length === 0) return null;
+  try {
+    const decoded = JSON.parse(`"${match[1]}"`) as string;
+    return decoded.replace(/\uFFFD+$/, "");
+  } catch {
+    return null;
+  }
+}
+
 export function decodeArg(value: unknown): unknown {
   if (typeof value !== "string") return value;
   const trimmed = value.trim();
@@ -297,6 +315,10 @@ export function decodeArg(value: unknown): unknown {
     try {
       return JSON.parse(trimmed);
     } catch {
+      if (first === '"') {
+        const recovered = decodeTruncatedJsonString(trimmed);
+        if (recovered !== null) return recovered;
+      }
       return value;
     }
   }

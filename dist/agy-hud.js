@@ -1379,6 +1379,22 @@ var friendlyToolNames = /* @__PURE__ */ new Map([
   ["read_resource", "MCP:resource"]
 ]);
 var skillPathRegex = /(?:^|[/\\])skills[/\\]([^/\\]+)[/\\]SKILL\.md$/i;
+var truncatedMarkerRegex = /\r?\n<truncated \d+ bytes>\s*$/;
+var validJsonStringPrefix = /^((?:[^"\\\u0000-\u001f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*)/;
+function decodeTruncatedJsonString(trimmed) {
+  if (!trimmed.startsWith('"')) return null;
+  const hasMarker = truncatedMarkerRegex.test(trimmed);
+  const body = (hasMarker ? trimmed.replace(truncatedMarkerRegex, "") : trimmed).slice(1);
+  if (!hasMarker && body.endsWith('"')) return null;
+  const match = body.match(validJsonStringPrefix);
+  if (!match || match[1].length === 0) return null;
+  try {
+    const decoded = JSON.parse(`"${match[1]}"`);
+    return decoded.replace(/\uFFFD+$/, "");
+  } catch {
+    return null;
+  }
+}
 function decodeArg(value) {
   if (typeof value !== "string") return value;
   const trimmed = value.trim();
@@ -1388,6 +1404,10 @@ function decodeArg(value) {
     try {
       return JSON.parse(trimmed);
     } catch {
+      if (first === '"') {
+        const recovered = decodeTruncatedJsonString(trimmed);
+        if (recovered !== null) return recovered;
+      }
       return value;
     }
   }
@@ -3080,6 +3100,33 @@ function mergeSubagents(payload, activity, config) {
     if (matchIdx < 0 && c.pRole) {
       const targetPrompt = c.pRole.toLowerCase();
       matchIdx = findNewestUnused(c.status, (s) => s.prompt !== void 0 && s.prompt.toLowerCase() === targetPrompt);
+      if (matchIdx < 0 && targetPrompt.length >= 64) {
+        const minPrefixLen = 64;
+        const pickLongestPrefix = (requireSameStatus) => {
+          let bestIdx = -1;
+          let bestLen = 0;
+          for (let i = fromTranscript.length - 1; i >= 0; i -= 1) {
+            if (used.has(i)) continue;
+            const entry = fromTranscript[i];
+            if (requireSameStatus && entry.status !== c.status) continue;
+            if (!entry.prompt) continue;
+            const sp = entry.prompt.toLowerCase();
+            if (sp.length < minPrefixLen) continue;
+            if (targetPrompt.startsWith(sp) || sp.startsWith(targetPrompt)) {
+              const overlap = Math.min(sp.length, targetPrompt.length);
+              if (overlap > bestLen) {
+                bestLen = overlap;
+                bestIdx = i;
+              }
+            }
+          }
+          return bestIdx;
+        };
+        matchIdx = pickLongestPrefix(true);
+        if (matchIdx < 0) {
+          matchIdx = pickLongestPrefix(false);
+        }
+      }
     }
     if (matchIdx < 0 && !c.pRole && c.pName) {
       const targetName = c.pName.toLowerCase();

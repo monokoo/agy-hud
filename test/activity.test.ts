@@ -682,3 +682,37 @@ test("collectActivity preserves early skills, mcps, and subagent IDs across larg
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("parseTranscriptActivity decodes CLI-truncated JSON string briefs cleanly", () => {
+  const truncatedBrief =
+    '"你是 Session `#108413` 的编码作者。\\n\\n### 隔离工作区约束（极重要）\\n- 严禁修改主工作区。\\n- 检查 `status=\\"upload_required\\"` 处理逻辑\\uFFFD\n<truncated 1157 bytes>';
+  const transcript = [
+    line({ step_index: 0, type: "USER_INPUT", content: "<USER_REQUEST>go</USER_REQUEST>" }),
+    line({
+      step_index: 1,
+      type: "PLANNER_RESPONSE",
+      created_at: "2026-12-14T11:40:00Z",
+      truncated_fields: ["tool_calls"],
+      tool_calls: [
+        {
+          name: "swarm",
+          args: {
+            action: '"add"',
+            name: '"fix-108413-dbg-author"',
+            brief: truncatedBrief
+          }
+        }
+      ]
+    })
+  ].join("\n");
+
+  const snap = parseTranscriptActivity(transcript, { agentState: "working" });
+  assert.equal(snap.subagents.length, 1);
+  assert.equal(snap.subagents[0].role, "fix-108413-dbg-author");
+  const prompt = snap.subagents[0].prompt ?? "";
+  assert.ok(prompt.startsWith("你是 Session `#108413` 的编码作者。 ### 隔离工作区约束（极重要）"), prompt);
+  assert.ok(prompt.includes('status="upload_required"'), prompt);
+  assert.ok(!prompt.includes("<truncated"), prompt);
+  assert.ok(!prompt.includes("\\n"), prompt);
+  assert.ok(!prompt.includes("\uFFFD"), prompt);
+});

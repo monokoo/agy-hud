@@ -898,10 +898,39 @@ function mergeSubagents(payload: Payload, activity: ActivitySnapshot | null, con
       const targetRole = c.pRole.toLowerCase();
       matchIdx = findNewestUnused(c.status, s => s.role.toLowerCase() === targetRole);
     }
-    // Pass 4: exact prompt match (Antigravity CLI populates payload.subagents[].role with subagent Prompt).
+    // Pass 4: exact prompt match, then longest prefix match for CLI-truncated transcript briefs
+    // (Antigravity CLI populates payload.subagents[].role with the full Prompt/brief while compact
+    // transcript.jsonl truncates long tool_calls args around ~1.5 KB).
     if (matchIdx < 0 && c.pRole) {
       const targetPrompt = c.pRole.toLowerCase();
       matchIdx = findNewestUnused(c.status, s => s.prompt !== undefined && s.prompt.toLowerCase() === targetPrompt);
+      if (matchIdx < 0 && targetPrompt.length >= 64) {
+        const minPrefixLen = 64;
+        const pickLongestPrefix = (requireSameStatus: boolean): number => {
+          let bestIdx = -1;
+          let bestLen = 0;
+          for (let i = fromTranscript.length - 1; i >= 0; i -= 1) {
+            if (used.has(i)) continue;
+            const entry = fromTranscript[i];
+            if (requireSameStatus && entry.status !== c.status) continue;
+            if (!entry.prompt) continue;
+            const sp = entry.prompt.toLowerCase();
+            if (sp.length < minPrefixLen) continue;
+            if (targetPrompt.startsWith(sp) || sp.startsWith(targetPrompt)) {
+              const overlap = Math.min(sp.length, targetPrompt.length);
+              if (overlap > bestLen) {
+                bestLen = overlap;
+                bestIdx = i;
+              }
+            }
+          }
+          return bestIdx;
+        };
+        matchIdx = pickLongestPrefix(true);
+        if (matchIdx < 0) {
+          matchIdx = pickLongestPrefix(false);
+        }
+      }
     }
     // Pass 5: exact name match against role only when role is absent (never match loosely by generic
     // typeName like "research" when a distinct role is present).

@@ -1023,3 +1023,52 @@ test("adaptive title reserves line-1 right slot on wide/laptop screens without d
   }));
   assert.ok(inline.includes(` │ ${title} │ `), inline);
 });
+
+test("mergeSubagents matches full live payload role against CLI-truncated transcript brief prefix", () => {
+  const fullBrief = [
+    "你是 Session `#108413`（Task `69341`）暴露的 P2-1 纯 Bug 的编码作者。现场证据见看板 #373。",
+    "",
+    "### 隔离工作区约束（极重要）",
+    "- 严禁修改主工作区 `/Users/me/repo`。",
+    "- 所有编辑、测试与本地 commit 均在 `/tmp/wt-108413-dbg` 完成。",
+    "- 完整排查 `status=\"upload_required\"` 与 `debug_terminal_without_upload` 的协作关系并补充回归测试。"
+  ].join("\n");
+  const truncatedPromptPrefix =
+    "你是 Session `#108413`（Task `69341`）暴露的 P2-1 纯 Bug 的编码作者。现场证据见看板 #373。 ### 隔离工作区约束（极重要） - 严禁修改主工作区 `/Users/me/repo`。";
+
+  const out = strip(render(
+    basePayload({
+      agent_state: "idle",
+      terminal_width: 120,
+      subagents: [
+        { name: "worker", role: fullBrief, model: "Gemini 4 Neon (High)", status: "running" }
+      ]
+    }),
+    {
+      config: { ...defaultConfig(), color: false, showAgents: true },
+      activity: {
+        runningTools: [],
+        completedTools: [],
+        skills: [],
+        mcps: [],
+        steps: null,
+        subagents: [
+          {
+            id: "bbafbdb7-4d7d-432a-b20b-96712bf07b27",
+            role: "fix-108413-dbg-author",
+            typeName: "swarm",
+            prompt: truncatedPromptPrefix,
+            title: "fix-108413-dbg-author",
+            status: "running",
+            model: "Gemini 4 Neon (High)",
+            inCurrentTurn: true
+          }
+        ]
+      }
+    }
+  ));
+
+  const agentLine = out.split("\n").find(l => l.startsWith("Agents (1): ")) ?? "";
+  assert.equal(agentLine, "Agents (1): ◐ fix-108413-dbg-author · 4 Neon High", out);
+  assert.ok(!agentLine.includes("隔离工作区约束"), agentLine);
+});
