@@ -2512,7 +2512,7 @@ function formatCost(usd) {
   return "<$0.001";
 }
 var titleColumns = 24;
-var adaptiveWideMinWidth = 100;
+var adaptiveWideMinWidth = 80;
 function renderTitle(raw, config, maxColsOverride) {
   if (!config.showTitle || typeof raw !== "string") return "";
   const text = sanitizeTitleText(raw);
@@ -2525,50 +2525,44 @@ function renderTitle(raw, config, maxColsOverride) {
   const clipped = visibleLen(text) > limit ? `${truncateColumns(text, Math.max(1, limit - 1))}\u2026` : text;
   return colorize(prefix + clipped, highPriority ? colorTitleHighlight : colorMuted, config.color);
 }
-function renderTopRightTitleRule(rawTitle, config, width) {
-  const maxTitleCols = Math.min(config.titleMaxColumns, Math.max(12, width - 6));
-  const titlePart = renderTitle(rawTitle, config, maxTitleCols);
-  if (titlePart === "") return "";
-  const titleWidth = visibleLen(titlePart);
-  const rightRule = colorize(" \u2500", colorMuted, config.color);
-  const leftRuleCols = width - titleWidth - 3;
-  if (leftRuleCols <= 0) {
-    return fit(titlePart, width);
+function packFlowHeaderWithAdaptiveTitle(flowSegments, rawTitle, config, width) {
+  const clean = typeof rawTitle === "string" ? sanitizeTitleText(rawTitle) : "";
+  if (!config.showTitle || clean === "") {
+    return packFlowLines(flowSegments, width);
   }
-  const leftRule = colorize("\u2500".repeat(leftRuleCols), colorMuted, config.color);
-  return `${leftRule} ${titlePart}${rightRule}`;
-}
-function applyAdaptiveTitle(lines, rawTitle, config, width) {
-  if (!config.showTitle || typeof rawTitle !== "string") return lines;
-  const clean = sanitizeTitleText(rawTitle);
-  if (clean === "") return lines;
   if (width < adaptiveWideMinWidth) {
+    const lines2 = packFlowLines(flowSegments, width);
     const compact = renderTitle(clean, config, width);
-    return compact !== "" ? [compact, ...lines] : lines;
+    return compact !== "" ? [compact, ...lines2] : lines2;
   }
-  const naturalTitle = renderTitle(clean, config);
-  const naturalWidth = visibleLen(naturalTitle);
-  if (naturalWidth === 0) return lines;
-  if (lines.length > 0) {
-    const line0Width = visibleLen(lines[0]);
-    const free = width - line0Width;
-    if (free >= naturalWidth + 2) {
+  const maxRightCols = Math.min(config.titleMaxColumns, Math.max(12, Math.floor(width * 0.35)));
+  const titlePart = renderTitle(clean, config, maxRightCols);
+  const titleWidth = visibleLen(titlePart);
+  if (titleWidth === 0) {
+    return packFlowLines(flowSegments, width);
+  }
+  const firstLineBudget = Math.max(20, width - titleWidth - 2);
+  const lines = packFlowLines(flowSegments, width, firstLineBudget);
+  if (lines.length === 0) {
+    return [titlePart];
+  }
+  const free = width - visibleLen(lines[0]);
+  if (free >= titleWidth + 2) {
+    const next = lines.slice();
+    next[0] = `${lines[0]}${" ".repeat(free - titleWidth)}${titlePart}`;
+    return next;
+  }
+  if (free >= 14) {
+    const fitted = renderTitle(clean, config, free - 2);
+    const fittedWidth = visibleLen(fitted);
+    if (fittedWidth > 0 && free >= fittedWidth + 2) {
       const next = lines.slice();
-      next[0] = `${lines[0]}${" ".repeat(free - naturalWidth)}${naturalTitle}`;
+      next[0] = `${lines[0]}${" ".repeat(free - fittedWidth)}${fitted}`;
       return next;
     }
-    if (free >= 16) {
-      const fitted = renderTitle(clean, config, free - 2);
-      const fittedWidth = visibleLen(fitted);
-      if (fittedWidth > 0 && free >= fittedWidth + 2) {
-        const next = lines.slice();
-        next[0] = `${lines[0]}${" ".repeat(free - fittedWidth)}${fitted}`;
-        return next;
-      }
-    }
   }
-  const ruleLine = renderTopRightTitleRule(clean, config, width);
-  return ruleLine !== "" ? [ruleLine, ...lines] : lines;
+  const fallback = renderTitle(clean, config, width);
+  return fallback !== "" ? [fallback, ...lines] : lines;
 }
 function fitTitleWithParts(baseParts, rawTitle, config, width, trailingParts, minCols) {
   const natural = visibleLen(renderTitle(rawTitle, config));
@@ -2667,10 +2661,7 @@ function renderMultiline(payload, config, width, modelSegment, ctxPct, quota, br
       envSeg,
       bgSeg
     ].filter(Boolean);
-    lines = packFlowLines(flowSegments, width);
-    if (adaptiveTitle) {
-      lines = applyAdaptiveTitle(lines, rawTitle, config, width);
-    }
+    lines = adaptiveTitle ? packFlowHeaderWithAdaptiveTitle(flowSegments, rawTitle, config, width) : packFlowLines(flowSegments, width);
   } else {
     let line1 = joinHeader(...line1Parts, titleText, stateText, costText);
     if (config.titlePriority === "high" && titleText !== "") {
@@ -2876,17 +2867,19 @@ function renderEnvLine(env, config, width, payload) {
   if (parts.length === 0) return "";
   return fit(parts.join(colorize(" \u2502 ", colorMuted, config.color)), width);
 }
-function packFlowLines(segments, width) {
+function packFlowLines(segments, width, firstLineMaxWidth = width) {
   const lines = [];
   let current = "";
+  const firstMax = Math.max(1, Math.min(width, firstLineMaxWidth));
+  const limitForCurrent = () => lines.length === 0 ? firstMax : width;
   for (const seg of segments) {
     if (!seg) continue;
     if (current === "") {
-      current = fit(seg, width);
+      current = fit(seg, limitForCurrent());
       continue;
     }
     const candidate = `${current} \u2502 ${seg}`;
-    if (visibleLen(candidate) <= width) {
+    if (visibleLen(candidate) <= limitForCurrent()) {
       current = candidate;
     } else {
       lines.push(current);

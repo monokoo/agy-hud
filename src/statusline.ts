@@ -135,7 +135,7 @@ export function formatCost(usd: number): string {
 }
 
 const titleColumns = 24;
-const adaptiveWideMinWidth = 100;
+const adaptiveWideMinWidth = 80;
 
 function renderTitle(raw: unknown, config: Config, maxColsOverride?: number): string {
   if (!config.showTitle || typeof raw !== "string") return "";
@@ -150,58 +150,56 @@ function renderTitle(raw: unknown, config: Config, maxColsOverride?: number): st
   return colorize(prefix + clipped, highPriority ? colorTitleHighlight : colorMuted, config.color);
 }
 
-function renderTopRightTitleRule(rawTitle: string, config: Config, width: number): string {
-  const maxTitleCols = Math.min(config.titleMaxColumns, Math.max(12, width - 6));
-  const titlePart = renderTitle(rawTitle, config, maxTitleCols);
-  if (titlePart === "") return "";
-  const titleWidth = visibleLen(titlePart);
-  const rightRule = colorize(" ─", colorMuted, config.color);
-  const leftRuleCols = width - titleWidth - 3;
-  if (leftRuleCols <= 0) {
-    return fit(titlePart, width);
+function packFlowHeaderWithAdaptiveTitle(
+  flowSegments: string[],
+  rawTitle: unknown,
+  config: Config,
+  width: number
+): string[] {
+  const clean = typeof rawTitle === "string" ? sanitizeTitleText(rawTitle) : "";
+  if (!config.showTitle || clean === "") {
+    return packFlowLines(flowSegments, width);
   }
-  const leftRule = colorize("─".repeat(leftRuleCols), colorMuted, config.color);
-  return `${leftRule} ${titlePart}${rightRule}`;
-}
-
-function applyAdaptiveTitle(lines: string[], rawTitle: unknown, config: Config, width: number): string[] {
-  if (!config.showTitle || typeof rawTitle !== "string") return lines;
-  const clean = sanitizeTitleText(rawTitle);
-  if (clean === "") return lines;
 
   // Narrow / phone screens: compact top left-aligned line using full width without decorative rules.
   if (width < adaptiveWideMinWidth) {
+    const lines = packFlowLines(flowSegments, width);
     const compact = renderTitle(clean, config, width);
     return compact !== "" ? [compact, ...lines] : lines;
   }
 
-  // Wide screens: right-align on line 1 when space allows (zero extra height); otherwise promote
-  // to a dedicated top right-aligned rule line.
-  const naturalTitle = renderTitle(clean, config);
-  const naturalWidth = visibleLen(naturalTitle);
-  if (naturalWidth === 0) return lines;
-
-  if (lines.length > 0) {
-    const line0Width = visibleLen(lines[0]);
-    const free = width - line0Width;
-    if (free >= naturalWidth + 2) {
-      const next = lines.slice();
-      next[0] = `${lines[0]}${" ".repeat(free - naturalWidth)}${naturalTitle}`;
-      return next;
-    }
-    if (free >= 16) {
-      const fitted = renderTitle(clean, config, free - 2);
-      const fittedWidth = visibleLen(fitted);
-      if (fittedWidth > 0 && free >= fittedWidth + 2) {
-        const next = lines.slice();
-        next[0] = `${lines[0]}${" ".repeat(free - fittedWidth)}${fitted}`;
-        return next;
-      }
-    }
+  // Wide & laptop screens: reserve a right-aligned slot on line 1 before packing flow segments so
+  // secondary segments naturally wrap onto line 2 instead of pushing the title into an extra row.
+  const maxRightCols = Math.min(config.titleMaxColumns, Math.max(12, Math.floor(width * 0.35)));
+  const titlePart = renderTitle(clean, config, maxRightCols);
+  const titleWidth = visibleLen(titlePart);
+  if (titleWidth === 0) {
+    return packFlowLines(flowSegments, width);
   }
 
-  const ruleLine = renderTopRightTitleRule(clean, config, width);
-  return ruleLine !== "" ? [ruleLine, ...lines] : lines;
+  const firstLineBudget = Math.max(20, width - titleWidth - 2);
+  const lines = packFlowLines(flowSegments, width, firstLineBudget);
+  if (lines.length === 0) {
+    return [titlePart];
+  }
+
+  const free = width - visibleLen(lines[0]);
+  if (free >= titleWidth + 2) {
+    const next = lines.slice();
+    next[0] = `${lines[0]}${" ".repeat(free - titleWidth)}${titlePart}`;
+    return next;
+  }
+  if (free >= 14) {
+    const fitted = renderTitle(clean, config, free - 2);
+    const fittedWidth = visibleLen(fitted);
+    if (fittedWidth > 0 && free >= fittedWidth + 2) {
+      const next = lines.slice();
+      next[0] = `${lines[0]}${" ".repeat(free - fittedWidth)}${fitted}`;
+      return next;
+    }
+  }
+  const fallback = renderTitle(clean, config, width);
+  return fallback !== "" ? [fallback, ...lines] : lines;
 }
 
 function fitTitleWithParts(
@@ -334,10 +332,9 @@ function renderMultiline(
       envSeg,
       bgSeg
     ].filter(Boolean);
-    lines = packFlowLines(flowSegments, width);
-    if (adaptiveTitle) {
-      lines = applyAdaptiveTitle(lines, rawTitle, config, width);
-    }
+    lines = adaptiveTitle
+      ? packFlowHeaderWithAdaptiveTitle(flowSegments, rawTitle, config, width)
+      : packFlowLines(flowSegments, width);
   } else {
     let line1 = joinHeader(...line1Parts, titleText, stateText, costText);
     if (config.titlePriority === "high" && titleText !== "") {
@@ -555,17 +552,19 @@ function renderEnvLine(env: WorkspaceEnv | null, config: Config, width: number, 
   return fit(parts.join(colorize(" │ ", colorMuted, config.color)), width);
 }
 
-function packFlowLines(segments: string[], width: number): string[] {
+function packFlowLines(segments: string[], width: number, firstLineMaxWidth: number = width): string[] {
   const lines: string[] = [];
   let current = "";
+  const firstMax = Math.max(1, Math.min(width, firstLineMaxWidth));
+  const limitForCurrent = () => (lines.length === 0 ? firstMax : width);
   for (const seg of segments) {
     if (!seg) continue;
     if (current === "") {
-      current = fit(seg, width);
+      current = fit(seg, limitForCurrent());
       continue;
     }
     const candidate = `${current} │ ${seg}`;
-    if (visibleLen(candidate) <= width) {
+    if (visibleLen(candidate) <= limitForCurrent()) {
       current = candidate;
     } else {
       lines.push(current);

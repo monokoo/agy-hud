@@ -946,8 +946,8 @@ test("flowHeader packs Skills and MCPs onto one line when wide, wraps when narro
   }
 });
 
-test("adaptive title right-aligns on wide screens, promotes to top rule when line 1 is full, and compact left-aligns on phone widths", () => {
-  const title = "锁拆分及计划按case拆分";
+test("adaptive title reserves line-1 right slot on wide/laptop screens without double rules and compact left-aligns on phone widths", () => {
+  const title = "AB实验验证情况";
   const cfg = {
     ...defaultConfig(),
     color: false,
@@ -955,39 +955,49 @@ test("adaptive title right-aligns on wide screens, promotes to top rule when lin
     flowHeader: true,
     showTitle: true,
     titlePosition: "adaptive" as const,
-    titleMaxColumns: 32,
+    titleMaxColumns: 36,
     showCost: false,
     showEnv: false
   };
 
-  // 1. Wide screen with room on line 1: right-aligned on line 1, no extra row.
-  const wide = strip(render(basePayload({ terminal_width: 140, conversation_title: title }), {
+  // 1. Wide display (160 cols): everything plus right-aligned title stays on line 1.
+  const wide = strip(render(basePayload({ terminal_width: 160, conversation_title: title }), {
     config: cfg,
     gitBranch: "main"
   }));
   const wideLines = wide.split("\n");
   assert.equal(wideLines.length, 1, wide);
-  assert.equal(visibleLen(wideLines[0]), 140, wideLines[0]);
+  assert.equal(visibleLen(wideLines[0]), 160, wideLines[0]);
   assert.ok(wideLines[0].endsWith(title), wideLines[0]);
   assert.ok(wideLines[0].includes("  " + title), wideLines[0]);
 
-  // 2. Wide screen where line 1 is already packed: promotes to top right-aligned rule line.
-  const crowded = strip(render(basePayload({
-    terminal_width: 104,
+  // 2. Laptop width (135 cols) with many header segments: reserves right slot on line 1 so
+  // secondary segments wrap onto line 2 instead of pushing the title into a duplicate rule bar.
+  const laptop = strip(render(basePayload({
+    terminal_width: 135,
     conversation_title: title,
     quota: {
-      "gemini-5h": { remaining_fraction: 0.75, reset_in_seconds: 5400 },
-      "gemini-weekly": { remaining_fraction: 0.8, reset_in_seconds: 432000 }
+      "gemini-5h": { remaining_fraction: 0.73, reset_in_seconds: 4140 },
+      "gemini-weekly": { remaining_fraction: 0.78, reset_in_seconds: 496800 }
     }
   }), {
-    config: { ...cfg, showEnv: true },
-    gitBranch: "fix/very-long-branch-name-for-packing",
-    workspaceEnv: { ruleFiles: 2, ruleLabel: "rules", mcpCount: 5, mcpNames: [], hookCount: 1 }
+    config: { ...cfg, showEnv: true, showCacheHit: true, showTokenSpeed: true },
+    gitBranch: "master",
+    tokenMetrics: {
+      inputTokens: 280000,
+      outputTokens: 21000,
+      cacheHitRatio: 0.988,
+      tokensPerSecond: 171
+    },
+    workspaceEnv: { ruleFiles: 3, ruleLabel: "rules", mcpCount: 5, mcpNames: [], hookCount: 1 }
   }));
-  const crowdedLines = crowded.split("\n");
-  assert.equal(visibleLen(crowdedLines[0]), 104, crowdedLines[0]);
-  assert.ok(crowdedLines[0].startsWith("─"), crowdedLines[0]);
-  assert.ok(crowdedLines[0].endsWith(` ${title} ─`), crowdedLines[0]);
+  const laptopLines = laptop.split("\n");
+  assert.equal(laptopLines.length, 2, laptop);
+  assert.equal(visibleLen(laptopLines[0]), 135, laptopLines[0]);
+  assert.ok(!laptopLines[0].includes("─"), laptopLines[0]);
+  assert.ok(laptopLines[0].endsWith("  " + title), laptopLines[0]);
+  assert.ok(laptopLines[1].includes("3 rules"), laptopLines[1]);
+  assert.ok(visibleLen(laptopLines[1]) <= 135, laptopLines[1]);
 
   // 3. Phone narrow width (44 cols): compact top left-aligned without rule padding, using full width.
   const phoneTitle = "优化手机端状态栏标题排版与截断";
@@ -1003,7 +1013,7 @@ test("adaptive title right-aligns on wide screens, promotes to top rule when lin
   }
 
   // 4. Inline mode keeps title embedded inside flowHeader segments.
-  const inline = strip(render(basePayload({ terminal_width: 140, conversation_title: title }), {
+  const inline = strip(render(basePayload({ terminal_width: 160, conversation_title: title }), {
     config: { ...cfg, titlePosition: "inline" as const },
     gitBranch: "main"
   }));
