@@ -2742,7 +2742,6 @@ var colorGreen = "\x1B[32m";
 var colorYellow = "\x1B[33m";
 var colorCyan = "\x1B[36m";
 var colorMagenta = "\x1B[35m";
-var colorBrightMagenta = "\x1B[95m";
 var colorRed = "\x1B[31m";
 var colorOrange = "\x1B[38;5;208m";
 var colorMuted = "\x1B[90m";
@@ -4002,15 +4001,10 @@ function contextPercent(ctx) {
   }
   return clampInt(Math.trunc(upstream + 0.5));
 }
-function compactQuotaColor(usagePct) {
-  if (usagePct >= 90) return colorRed;
-  if (usagePct >= 75) return colorBrightMagenta;
-  return colorGreen;
-}
 function compactWindowLabel(config, window) {
   const prefix = window.label === "W" ? "7d" : window.label || "Usage";
   const rawVal = usageValue(config, window, true);
-  const val = window.usagePct !== void 0 ? colorize(rawVal, compactQuotaColor(window.usagePct), config.color) : rawVal;
+  const val = window.usagePct !== void 0 ? colorize(rawVal, percentageColor(window.usagePct), config.color) : rawVal;
   const reset = window.reset !== "" ? colorize(inlineResetSuffix(config, window.reset), colorMuted, config.color) : "";
   return `${colorize(`${prefix}:`, colorMuted, config.color)} ${val}${reset}`;
 }

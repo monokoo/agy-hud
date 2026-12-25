@@ -13,7 +13,6 @@ const colorGreen = "\x1b[32m";
 const colorYellow = "\x1b[33m";
 const colorCyan = "\x1b[36m";
 const colorMagenta = "\x1b[35m";
-const colorBrightMagenta = "\x1b[95m";
 const colorRed = "\x1b[31m";
 const colorOrange = "\x1b[38;5;208m";
 const colorMuted = "\x1b[90m";
@@ -1663,17 +1662,11 @@ function contextPercent(ctx: Payload["context_window"]): number {
   return clampInt(Math.trunc(upstream + 0.5));
 }
 
-function compactQuotaColor(usagePct: number): string {
-  if (usagePct >= 90) return colorRed;
-  if (usagePct >= 75) return colorBrightMagenta;
-  return colorGreen;
-}
-
 function compactWindowLabel(config: Config, window: QuotaWindowDisplay): string {
   const prefix = window.label === "W" ? "7d" : window.label || "Usage";
   const rawVal = usageValue(config, window, true);
   const val = window.usagePct !== undefined
-    ? colorize(rawVal, compactQuotaColor(window.usagePct), config.color)
+    ? colorize(rawVal, percentageColor(window.usagePct), config.color)
     : rawVal;
   const reset = window.reset !== ""
     ? colorize(inlineResetSuffix(config, window.reset), colorMuted, config.color)

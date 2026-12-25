@@ -538,7 +538,7 @@ test("usage_style compact renders 5h and 7d without progress bars while preservi
   assert.ok(untouched.includes("5h: 100% │ 7d: 100%"), untouched);
   assert.ok(!untouched.includes("Usage "), untouched);
 
-  // Color bands matching local claude-hud: >25% remaining = green (32), 11-25% = brightMagenta (95), <=10% = red (31)
+  // Color bands aligned with percentageColor: >50% remaining = green (32), 26-50% = yellow (33), 11-25% = orange (38;5;208), <=10% = red (31)
   const colorCfg = { ...config, color: true };
   const coloredMid = render(
     basePayload({
@@ -551,7 +551,20 @@ test("usage_style compact renders 5h and 7d without progress bars while preservi
     { config: colorCfg, now }
   );
   assert.ok(coloredMid.includes("\x1b[32m57%\x1b[0m"), coloredMid);
-  assert.ok(coloredMid.includes("\x1b[95m18%\x1b[0m"), coloredMid);
+  assert.ok(coloredMid.includes("\x1b[38;5;208m18%\x1b[0m"), coloredMid);
+
+  const coloredWarn = render(
+    basePayload({
+      terminal_width: 220,
+      quota: {
+        "gemini-5h": { remaining_fraction: 0.50, reset_in_seconds: 43 * 60 },
+        "gemini-weekly": { remaining_fraction: 0.35, reset_in_seconds: (3 * 24 + 3) * 3600 }
+      }
+    }),
+    { config: colorCfg, now }
+  );
+  assert.ok(coloredWarn.includes("\x1b[33m50%\x1b[0m"), coloredWarn);
+  assert.ok(coloredWarn.includes("\x1b[33m35%\x1b[0m"), coloredWarn);
 
   const coloredCritical = render(
     basePayload({
