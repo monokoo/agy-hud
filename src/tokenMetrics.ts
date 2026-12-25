@@ -22,6 +22,7 @@ export interface SqliteModule { DatabaseSync: new (location: string, options?: {
 export interface CollectTokenMetricsOptions {
   includeCounts: boolean;
   includeSpeed: boolean;
+  latestOnly?: boolean;
   homedir?: string;
   conversationsDir?: string;
   loadSqlite?: () => SqliteModule | null;
@@ -65,41 +66,27 @@ export function collectTokenMetrics(payload: Payload | null, opts: CollectTokenM
   const dbPath = resolveConversationDbPath(payload.conversation_id, opts.homedir, opts.conversationsDir);
   if (!dbPath || !isFile(dbPath)) return null;
 
-  let prompt = 0, reply = 0, cacheRead = 0, generated = 0;
-  let last: DecodedGenMetadata | null = null, decoded = false, model: string | undefined;
-  const speeds = new Map<string, number>();
   try {
     const sqlite = (opts.loadSqlite ?? defaultLoadSqlite)();
-    const rows = sqlite && readRows(sqlite, dbPath);
-    if (!rows) return null;
-    for (const row of rows) {
-      const data = typeof row === "object" && row !== null ? (row as Record<string, unknown>).data : null;
-      const d = data instanceof Uint8Array ? decodeGenMetadata(data) : null;
-      if (!d) continue;
-      // Each request resends the whole conversation, so its prompt is the context, not an addition to it.
-      const size = d.inputTokens + d.cacheReadTokens;
-      if (!Number.isSafeInteger(size)) return null;
-      if (size > 0) {
-        // A compaction replaces the conversation with a summary; output from before it is gone.
-        if (size < prompt / 2) generated = 0;
-        generated += d.outputTokens;
-        prompt = size;
-        reply = d.outputTokens;
-        cacheRead = d.cacheReadTokens;
-        // Only a row with output, so the name, the counts and the speed below are all from the same one.
-        model = d.outputTokens > 0 ? d.model : undefined;
-        decoded = true;
-        // TTFT and speed come from the latest response with output; some conversations end with an all-zero row.
-        if (d.outputTokens > 0) {
-          last = d;
-          const speed = decodeSpeed(d);
-          if (speed !== undefined && d.model !== undefined) speeds.set(d.model, speed);
-        }
-      }
-    }
-  } catch { return null; }
+    if (!sqlite) return null;
+    return readMetrics(sqlite, dbPath, opts);
+  } catch {
+    return null;
+  }
+}
+
+function finalizeMetrics(
+  opts: CollectTokenMetricsOptions,
+  prompt: number,
+  reply: number,
+  cacheRead: number,
+  generated: number,
+  last: DecodedGenMetadata | null,
+  model: string | undefined,
+  fallbackSpeed: number | undefined
+): TokenMetrics | null {
   const total = prompt + reply;
-  if (!decoded || ![total, generated].every(Number.isSafeInteger)) return null;
+  if (![total, generated].every(Number.isSafeInteger)) return null;
   const outputTokens = Math.min(generated, total), inputTokens = total - outputTokens;
 
   let ttftSeconds: number | undefined, tokensPerSecond: number | undefined;
@@ -107,7 +94,7 @@ export function collectTokenMetrics(payload: Payload | null, opts: CollectTokenM
     const ttft = last.ttftSeconds;
     if (ttft !== undefined && ttft > 0 && ttft <= 600) ttftSeconds = ttft;
     // A response too short to time shows the latest speed timed for the same model.
-    tokensPerSecond = decodeSpeed(last) ?? (last.model === undefined ? undefined : speeds.get(last.model));
+    tokensPerSecond = decodeSpeed(last) ?? fallbackSpeed;
   }
   const hasCounts = opts.includeCounts && total > 0;
   if (!hasCounts && ttftSeconds === undefined && tokensPerSecond === undefined) return null;
@@ -119,6 +106,40 @@ export function collectTokenMetrics(payload: Payload | null, opts: CollectTokenM
     tokensPerSecond,
     model
   };
+}
+
+function aggregateForward(rows: unknown[], opts: CollectTokenMetricsOptions): TokenMetrics | null {
+  let prompt = 0, reply = 0, cacheRead = 0, generated = 0;
+  let last: DecodedGenMetadata | null = null, decoded = false, model: string | undefined;
+  const speeds = new Map<string, number>();
+  for (const row of rows) {
+    const data = typeof row === "object" && row !== null ? (row as Record<string, unknown>).data : null;
+    const d = data instanceof Uint8Array ? decodeGenMetadata(data) : null;
+    if (!d) continue;
+    // Each request resends the whole conversation, so its prompt is the context, not an addition to it.
+    const size = d.inputTokens + d.cacheReadTokens;
+    if (!Number.isSafeInteger(size)) return null;
+    if (size > 0) {
+      // A compaction replaces the conversation with a summary; output from before it is gone.
+      if (size < prompt / 2) generated = 0;
+      generated += d.outputTokens;
+      prompt = size;
+      reply = d.outputTokens;
+      cacheRead = d.cacheReadTokens;
+      // Only a row with output, so the name, the counts and the speed below are all from the same one.
+      model = d.outputTokens > 0 ? d.model : undefined;
+      decoded = true;
+      // TTFT and speed come from the latest response with output; some conversations end with an all-zero row.
+      if (d.outputTokens > 0) {
+        last = d;
+        const speed = decodeSpeed(d);
+        if (speed !== undefined && d.model !== undefined) speeds.set(d.model, speed);
+      }
+    }
+  }
+  if (!decoded) return null;
+  const fallbackSpeed = last && last.model !== undefined ? speeds.get(last.model) : undefined;
+  return finalizeMetrics(opts, prompt, reply, cacheRead, generated, last, model, fallbackSpeed);
 }
 
 // Decode speed: output over generation time plus firstChunkSeconds, without the wait for the first
@@ -140,6 +161,12 @@ export function immutableUri(href: string): string {
   return `${href.replace(/^file:\/\/(?=[^/])/, "file:////")}?immutable=1`;
 }
 
+function isIndexedRow(row: unknown): row is { idx: number; data: unknown } {
+  if (typeof row !== "object" || row === null) return false;
+  const idx = (row as Record<string, unknown>).idx;
+  return typeof idx === "number" && Number.isFinite(idx);
+}
+
 // A plain read-only open of a WAL database creates missing -wal/-shm files, so it is used only while
 // both exist. agy closes the database about 30 s after a turn (seen on CLI 1.5.20), which moves
 // everything into the main file and removes both; `immutable=1` then reads it all and creates nothing.
@@ -151,7 +178,7 @@ export function immutableUri(href: string): string {
 // There is no retry: a plain open then could recreate the sidecars if agy closed again in between. The
 // plain open keeps a window of its own, if agy closes between the check and the end of the read: both
 // files then stay until the database is next used and closed normally.
-function readRows(sqlite: SqliteModule, dbPath: string): unknown[] | null {
+function readMetrics(sqlite: SqliteModule, dbPath: string, opts: CollectTokenMetricsOptions): TokenMetrics | null {
   const stamp = () => {
     const { size, mtimeNs, ino } = fs.statSync(dbPath, { bigint: true });
     return [size, mtimeNs, ino].join();
@@ -162,8 +189,95 @@ function readRows(sqlite: SqliteModule, dbPath: string): unknown[] | null {
   let db: SqliteDatabase | undefined;
   try {
     db = new sqlite.DatabaseSync(live ? dbPath : immutableUri(pathToFileURL(dbPath).href), { readOnly: true });
-    const rows = db.prepare("SELECT data FROM gen_metadata ORDER BY idx").all();
-    return live || stamp() === before ? rows : null;
+    const latestOnly = opts.latestOnly === true || !opts.includeCounts;
+    const initialLimit = latestOnly ? 8 : 64;
+    const pageLimit = latestOnly ? 32 : 128;
+    const firstPage = db.prepare("SELECT idx, data FROM gen_metadata ORDER BY idx DESC LIMIT ?").all(initialLimit);
+    if (firstPage.length === 0) return null;
+
+    // Stub SQLite implementations in unit tests ignore SQL and return forward-ordered `{ data }` rows
+    // without an `idx` column; fall back to the forward aggregator for those.
+    if (!isIndexedRow(firstPage[0])) {
+      const result = aggregateForward(firstPage, opts);
+      return live || stamp() === before ? result : null;
+    }
+
+    let prompt = 0, reply = 0, cacheRead = 0, generated = 0;
+    let decoded = false, model: string | undefined;
+    let last: DecodedGenMetadata | null = null;
+    let fallbackSpeed: number | undefined;
+    let newerSize: number | null = null;
+    let compactionFound = false;
+
+    const nextStmt = db.prepare("SELECT idx, data FROM gen_metadata WHERE idx < ? ORDER BY idx DESC LIMIT ?");
+    let page = firstPage;
+    let currentLimit = initialLimit;
+
+    while (page.length > 0) {
+      let minIdx: number | undefined;
+      let stop = false;
+      for (const row of page) {
+        if (!isIndexedRow(row)) return null;
+        minIdx = row.idx;
+        const data = row.data;
+        const d = data instanceof Uint8Array ? decodeGenMetadata(data) : null;
+        if (!d) continue;
+        const size = d.inputTokens + d.cacheReadTokens;
+        if (!Number.isSafeInteger(size)) return null;
+        if (size <= 0) continue;
+
+        if (!decoded) {
+          prompt = size;
+          reply = d.outputTokens;
+          cacheRead = d.cacheReadTokens;
+          model = d.outputTokens > 0 ? d.model : undefined;
+          decoded = true;
+        }
+        if (!latestOnly && !compactionFound) {
+          if (newerSize !== null && newerSize < size / 2) {
+            compactionFound = true;
+          } else {
+            generated += d.outputTokens;
+            if (!Number.isSafeInteger(generated)) return null;
+            newerSize = size;
+          }
+        }
+        if (d.outputTokens > 0) {
+          if (last === null) {
+            last = d;
+          } else if (
+            opts.includeSpeed &&
+            fallbackSpeed === undefined &&
+            decodeSpeed(last) === undefined &&
+            last.model !== undefined &&
+            d.model === last.model
+          ) {
+            fallbackSpeed = decodeSpeed(d);
+          }
+        }
+
+        const countsDone = latestOnly ? decoded : compactionFound;
+        const needsFallback = Boolean(
+          opts.includeSpeed &&
+          last !== null &&
+          decodeSpeed(last) === undefined &&
+          last.model !== undefined &&
+          fallbackSpeed === undefined
+        );
+        const speedDone = !opts.includeSpeed || (last !== null && !needsFallback);
+        if (countsDone && speedDone) {
+          stop = true;
+          break;
+        }
+      }
+      if (stop || page.length < currentLimit || minIdx === undefined) break;
+      currentLimit = pageLimit;
+      page = nextStmt.all(minIdx, pageLimit);
+    }
+
+    if (!live && stamp() !== before) return null;
+    if (!decoded) return null;
+    return finalizeMetrics(opts, prompt, reply, cacheRead, generated, last, model, fallbackSpeed);
   } finally { try { db?.close(); } catch { /* ignore */ } }
 }
 

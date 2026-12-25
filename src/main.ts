@@ -124,7 +124,7 @@ export function renderStatusline(
             .filter(s => {
               if (!s || typeof s.status !== "string") return false;
               const st = s.status.trim().toLowerCase();
-              return st === "running" || st === "working" || st === "thinking" || st === "tool_use" || st === "in_progress";
+              return st === "running" || st === "working" || st === "thinking" || st === "tool_use" || st === "in_progress" || st === "waiting_for_dependents";
             })
             .flatMap(s => {
               const out: string[] = [];
@@ -460,6 +460,7 @@ export async function runCli(args: string[], deps: CliDeps = {}): Promise<number
         tokenMetrics = collectTokenMetrics(payload, {
           includeCounts: cfg.showTokens || cfg.showCacheHit,
           includeSpeed: cfg.showTokenSpeed,
+          latestOnly: !cfg.showTokens,
           homedir: deps.tokenMetricsHomedir,
           conversationsDir: deps.tokenMetricsConversationsDir,
           loadSqlite: deps.loadSqlite

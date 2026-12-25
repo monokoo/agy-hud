@@ -1115,3 +1115,34 @@ test("Skills and MCPs cap at 4 latest items with +N more and shrink cleanly on n
   assert.ok(skillLine.includes("+") && skillLine.endsWith(" more"), skillLine);
   assert.ok(visibleLen(skillLine) <= 48, `skillLine exceeded (${visibleLen(skillLine)}): ${skillLine}`);
 });
+
+test("subagent model aligns omitted major version with same-family parent and recognizes waiting_for_dependents as running", () => {
+  const colorCfg = { ...defaultConfig(), color: true, showAgents: true };
+  const rendered = render(
+    basePayload({
+      agent_state: "working",
+      model: { id: "gemini-4-neon-high", display_name: "Gemini 4 Neon (High)", effort: "high" },
+      terminal_width: 220,
+      subagents: [
+        { name: "self", role: "Coder Same", model: "Gemini Neon (High)", status: "running" },
+        { name: "self", role: "Verifier Med", model: "Gemini Neon (Medium)", status: "waiting_for_dependents" },
+        { name: "self", role: "Tracker", model: "Gemini Helium (High)", status: "running" },
+        { name: "self", role: "Legacy Gen3", model: "gemini-3-neon-high", status: "running" }
+      ]
+    }),
+    { config: colorCfg }
+  );
+  const plain = strip(rendered);
+  // Same family without version prefix aligns to parent version "4" and keeps blue color (34).
+  assert.ok(plain.includes("◐ Coder Same · 4 Neon High"), plain);
+  assert.ok(rendered.includes("\x1b[34m4 Neon High\x1b[0m"), rendered);
+  // Same family with different effort aligns version to "4 Neon Med" and highlights magenta (35);
+  // waiting_for_dependents renders with running indicator ◐.
+  assert.ok(plain.includes("◐ Verifier Med · 4 Neon Med"), plain);
+  assert.ok(rendered.includes("\x1b[35m4 Neon Med\x1b[0m"), rendered);
+  // Different family (Helium) and explicit different major version (3 Neon High) remain untouched and magenta.
+  assert.ok(plain.includes("◐ Tracker · Helium High"), plain);
+  assert.ok(rendered.includes("\x1b[35mHelium High\x1b[0m"), rendered);
+  assert.ok(plain.includes("◐ Legacy Gen3 · 3 Neon High"), plain);
+  assert.ok(rendered.includes("\x1b[35m3 Neon High\x1b[0m"), rendered);
+});

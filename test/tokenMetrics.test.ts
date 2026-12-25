@@ -524,3 +524,87 @@ test("runCli keeps defaults off and tolerates malformed payload types", async ()
   const malformed = await run({ color: false, flow_header: false, show_env: false, show_tokens: true, show_token_speed: true }, { ...payload, agent_state: 123, conversation_id: { bad: true } });
   assert.equal(malformed.split("\n").length, 2);
 });
+
+test("real SQLite reads latest rows in reverse order and stops early for latestOnly and compaction boundaries", { skip: realSqlite === null }, () => {
+  const convDir = tempDir("agy-hud-rev-");
+  const dbPath = path.join(convDir, "conv-big.db");
+  const writer = new realSqlite!.DatabaseSync(dbPath);
+  writer.exec?.("PRAGMA journal_mode=WAL; CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);");
+  const ins = writer.prepare("INSERT INTO gen_metadata (idx, data) VALUES (?, ?)");
+  const neon = "Gemini Neon (High)";
+  // Build 150 historical rows across two compactions: idx 0..79, compaction at 80, idx 80..129, compaction at 130, idx 130..149.
+  for (let i = 0; i < 80; i += 1) {
+    ins.run?.(i, encRow({ inp: 5_000, cache: 50_000 + i * 2_000, out: 400, ttft: [2, 0], gen: [4, 0], model: neon }));
+  }
+  for (let i = 80; i < 130; i += 1) {
+    ins.run?.(i, encRow({ inp: 5_000, cache: 30_000 + (i - 80) * 3_000, out: 500, ttft: [2, 0], gen: [4, 0], model: neon }));
+  }
+  for (let i = 130; i < 149; i += 1) {
+    ins.run?.(i, encRow({ inp: 2_000, cache: 35_000 + (i - 130) * 2_000, out: 300, ttft: [3, 0], gen: [2, 0], model: neon }));
+  }
+  // Final row has genDuration < 0.5s so speed must fall back to idx=148 (300 / (2 + 1) = 100 tok/s).
+  ins.run?.(149, encRow({ inp: 2_000, cache: 75_000, out: 150, ttft: [4, 500_000_000], gen: [0, 300_000_000], model: neon }));
+
+  const makeSpySqlite = () => {
+    let rowsRead = 0;
+    const mod: SqliteModule = {
+      DatabaseSync: class {
+        private db: InstanceType<SqliteModule["DatabaseSync"]>;
+        constructor(loc: string, opts?: { readOnly?: boolean }) {
+          this.db = new realSqlite!.DatabaseSync(loc, opts);
+        }
+        prepare(sql: string) {
+          const stmt = this.db.prepare(sql);
+          return {
+            all: (...args: unknown[]) => {
+              const out = stmt.all(...args);
+              rowsRead += out.length;
+              return out;
+            }
+          };
+        }
+        close() { this.db.close(); }
+      }
+    };
+    return { mod, getRowsRead: () => rowsRead };
+  };
+
+  try {
+    // 1. latestOnly=true (show_tokens=false, show_cache_hit=true, show_token_speed=true) reads only a tiny tail.
+    const spyLatest = makeSpySqlite();
+    const latest = collectTokenMetrics({ conversation_id: "conv-big" }, {
+      includeCounts: true,
+      includeSpeed: true,
+      latestOnly: true,
+      conversationsDir: convDir,
+      loadSqlite: () => spyLatest.mod
+    });
+    assert.ok(latest);
+    assert.equal(latest.cacheHitRatio, 75_000 / 77_000);
+    assert.ok(Math.abs((latest.ttftSeconds ?? 0) - 4.5) < 0.01);
+    assert.ok(Math.abs((latest.tokensPerSecond ?? 0) - 100) < 0.01);
+    assert.equal(latest.model, neon);
+    assert.ok(spyLatest.getRowsRead() <= 16, `expected <= 16 rows read for latestOnly, got ${spyLatest.getRowsRead()}`);
+
+    // 2. Full counts mode (latestOnly=false) stops right after the latest compaction boundary (idx=130)
+    //    instead of scanning all 150 rows, while returning identical inputTokens/outputTokens.
+    const spyCompacted = makeSpySqlite();
+    const full = collectTokenMetrics({ conversation_id: "conv-big" }, {
+      includeCounts: true,
+      includeSpeed: true,
+      latestOnly: false,
+      conversationsDir: convDir,
+      loadSqlite: () => spyCompacted.mod
+    });
+    assert.ok(full);
+    const expectedGenerated = 19 * 300 + 150; // idx 130..149
+    const expectedTotal = 77_000 + 150;
+    assert.equal(full.outputTokens, expectedGenerated);
+    assert.equal(full.inputTokens, expectedTotal - expectedGenerated);
+    assert.equal(full.cacheHitRatio, 75_000 / 77_000);
+    assert.ok(Math.abs((full.tokensPerSecond ?? 0) - 100) < 0.01);
+    assert.ok(spyCompacted.getRowsRead() < 150, `expected early stop before full 150 rows, got ${spyCompacted.getRowsRead()}`);
+  } finally {
+    writer.close();
+  }
+});

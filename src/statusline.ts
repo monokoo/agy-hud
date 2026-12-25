@@ -714,13 +714,38 @@ function stripEffortSuffix(modelLabel: string): string {
     .toLowerCase();
 }
 
-function formatSubagentModel(raw: string | undefined, payload: Payload): string {
+const leadingVersionRegex = /^(\d+(?:\.\d+)?)\s+(.+)$/;
+
+function stripVersionPrefix(modelLabel: string): string {
+  const m = modelLabel.match(leadingVersionRegex);
+  return m ? m[2] : modelLabel;
+}
+
+// Subagent launch args often omit the major generation number (e.g. "Gemini Neon (High)" vs parent
+// "Gemini 4 Neon (High)"). Align the omitted version prefix when both share the same model family
+// so chips stay uniform and same-model subagents are not miscolored as heterogeneous.
+function alignSubagentModelWithParent(modelLabel: string, parentModel: string): string {
+  if (!modelLabel || !parentModel || leadingVersionRegex.test(modelLabel)) {
+    return modelLabel;
+  }
+  const parentVer = parentModel.match(leadingVersionRegex);
+  if (!parentVer) return modelLabel;
+  const parentFamily = stripEffortSuffix(parentVer[2]);
+  const childFamily = stripEffortSuffix(modelLabel);
+  if (parentFamily !== "" && parentFamily === childFamily) {
+    return `${parentVer[1]} ${modelLabel}`;
+  }
+  return modelLabel;
+}
+
+function formatSubagentModel(raw: string | undefined, payload: Payload, parentModel?: string): string {
   const value = raw?.trim() || "";
   if (value === "" || value.toLowerCase() === "inherit") {
     const parent = payload.model?.display_name || payload.model?.id || "";
     return parent ? normalizeSubagentModelString(parent, payload.model?.effort) : "";
   }
-  return normalizeSubagentModelString(value);
+  const formatted = normalizeSubagentModelString(value);
+  return parentModel ? alignSubagentModelWithParent(formatted, parentModel) : formatted;
 }
 
 function normalizeSubagentStatus(raw: unknown): SubagentStatus {
@@ -731,6 +756,7 @@ function normalizeSubagentStatus(raw: unknown): SubagentStatus {
     case "thinking":
     case "tool_use":
     case "in_progress":
+    case "waiting_for_dependents":
       return "running";
     case "failed":
     case "error":
@@ -828,7 +854,7 @@ function chooseSubagentModel(transcriptModel: string | undefined, payloadModel: 
       if (pIsAlias) return t;
       const pBase = stripEffortSuffix(normalizeSubagentModelString(p));
       const tBase = stripEffortSuffix(normalizeSubagentModelString(t));
-      if (pBase !== "" && pBase === tBase) return t;
+      if (pBase !== "" && (pBase === tBase || stripVersionPrefix(pBase) === stripVersionPrefix(tBase))) return t;
     }
     if (pIsAlias && !tIsAlias) return t;
     return p;
@@ -1036,7 +1062,7 @@ function renderSubagentChip(
       ? colorRed
       : colorMuted;
 
-  const modelLabel = formatSubagentModel(sub.model, payload);
+  const modelLabel = formatSubagentModel(sub.model, payload, parentModel);
   const modelDiffers = Boolean(modelLabel && parentModel && modelLabel !== parentModel);
   const modelColor = modelDiffers ? colorMagenta : colorBlue;
 

@@ -756,3 +756,170 @@ test("parseTranscriptActivity keeps stable first-seen order for tools/skills/mcp
     { name: "mcp-1:c", count: 1 }
   ]);
 });
+
+test("send_message reactivates completed subagents, rolls back on error, and resolves running target to role name", () => {
+  const convId = "2843e775-39fa-48e5-828b-5b8eeef6d1f2";
+  const baseLines = [
+    JSON.stringify({
+      type: "PLANNER_RESPONSE",
+      created_at: "2026-12-23T01:00:00Z",
+      tool_calls: [{ name: "invoke_subagent", args: { TypeName: '"self"', Role: '"Stage4 Dedup Architect"', Model: '"Gemini Carbon (High)"', Prompt: '"Design dedup"' } }]
+    }),
+    JSON.stringify({
+      type: "GENERIC",
+      status: "DONE",
+      created_at: "2026-12-23T01:00:02Z",
+      content: `Created the following subagent: {\n  "conversationId": "${convId}"\n}`
+    }),
+    JSON.stringify({
+      type: "SYSTEM_MESSAGE",
+      created_at: "2026-12-23T01:05:00Z",
+      content: `[Message] timestamp=2026-12-23T01:05:00Z sender=${convId}\nDone`
+    }),
+    JSON.stringify({ type: "USER_INPUT", content: "next wave" }),
+    JSON.stringify({
+      type: "PLANNER_RESPONSE",
+      created_at: "2026-12-23T01:10:00Z",
+      tool_calls: [{ name: "send_message", args: { Recipient: JSON.stringify(convId), Message: '"Review Wave 32"' } }]
+    })
+  ];
+
+  // While send_message is in flight: target displays the subagent's role name instead of 8-char UUID,
+  // and the subagent transitions back to running in the current turn.
+  const inflight = parseTranscriptActivity(baseLines.join("\n"), { agentState: "tool_use" });
+  assert.equal(inflight.runningTools.length, 1);
+  assert.equal(inflight.runningTools[0].name, "Msg");
+  assert.equal(inflight.runningTools[0].target, "Stage4 Dedup Architect");
+  assert.equal(inflight.subagents.length, 1);
+  assert.equal(inflight.subagents[0].status, "running");
+  assert.equal(inflight.subagents[0].inCurrentTurn, true);
+
+  // If send_message fails with GENERIC ERROR, reactivation rolls back to completed.
+  const errored = parseTranscriptActivity(
+    [
+      ...baseLines,
+      JSON.stringify({ type: "GENERIC", status: "ERROR", created_at: "2026-12-23T01:10:01Z", error: "subagent not found" })
+    ].join("\n"),
+    { agentState: "working" }
+  );
+  assert.equal(errored.subagents[0].status, "completed");
+
+  // If send_message succeeds, subagent remains running until its next SYSTEM_MESSAGE arrives.
+  const active = parseTranscriptActivity(
+    [
+      ...baseLines,
+      JSON.stringify({ type: "GENERIC", status: "DONE", created_at: "2026-12-23T01:10:01Z", content: "Message delivered." })
+    ].join("\n"),
+    { agentState: "idle" }
+  );
+  assert.equal(active.subagents[0].status, "running");
+
+  const doneAgain = parseTranscriptActivity(
+    [
+      ...baseLines,
+      JSON.stringify({ type: "GENERIC", status: "DONE", created_at: "2026-12-23T01:10:01Z", content: "Message delivered." }),
+      JSON.stringify({ type: "SYSTEM_MESSAGE", created_at: "2026-12-23T01:15:00Z", content: `[Message] timestamp=2026-12-23T01:15:00Z sender=${convId}\nWave 32 approved` })
+    ].join("\n"),
+    { agentState: "working" }
+  );
+  assert.equal(doneAgain.subagents[0].status, "completed");
+});
+
+test("manage_subagents list snapshot parses active states (including waiting_for_dependents) and truncated JSON arrays", () => {
+  const idRun = "2843e775-39fa-48e5-828b-5b8eeef6d1f2";
+  const idWait = "82d2cc6a-dd2f-4601-9922-c45d85ad5ffe";
+  const idIdle = "a978cf7e-aaf8-4200-af39-118cd10694bb";
+  const truncatedContent =
+    'Created At: 2026-12-24T15:29:09+08:00\nCompleted At: 2026-12-24T15:29:17+08:00\nYou have 6 active subagent(s):\n' +
+    `[{"role":"R25 Mission Tracker","type":"self","conversationId":"${idWait}","state":"waiting_for_dependents","lastStepTime":"2026-12-24T06:50:51Z"},` +
+    `{"role":"Stage4 Dedup Architect","type":"self","conversationId":"${idRun}","state":"running","lastStepTime":"2026-12-24T06:51:00Z"},` +
+    `{"role":"Wave31 Verifier","type":"self","conversationId":"${idIdle}","state":"idle","lastStepTime":"2026-12-24T06:40:00Z"},` +
+    `{"role":"Truncated Tail Worker","type":"self","conversationId":"deadbeef-0000-0000-0000-000000000000","state":"runni`;
+
+  const text = [
+    JSON.stringify({ type: "USER_INPUT", content: "check subagents" }),
+    JSON.stringify({
+      type: "PLANNER_RESPONSE",
+      created_at: "2026-12-24T06:51:05Z",
+      tool_calls: [{ name: "manage_subagents", args: { Action: '"list"' } }]
+    }),
+    JSON.stringify({
+      type: "GENERIC",
+      status: "DONE",
+      created_at: "2026-12-24T06:51:06Z",
+      content: truncatedContent,
+      truncated_fields: ["content"]
+    }),
+    // Subsequent send_message to the idle member resolved via list recovers its role name.
+    JSON.stringify({
+      type: "PLANNER_RESPONSE",
+      created_at: "2026-12-24T06:52:00Z",
+      tool_calls: [{ name: "send_message", args: { Recipient: JSON.stringify(idIdle), Message: '"Verify fix"' } }]
+    })
+  ].join("\n");
+
+  const snap = parseTranscriptActivity(text, { agentState: "tool_use" });
+  const byId = new Map(snap.subagents.map(s => [s.id, s]));
+  assert.equal(byId.get(idWait)?.role, "R25 Mission Tracker");
+  assert.equal(byId.get(idWait)?.status, "running");
+  assert.equal(byId.get(idRun)?.role, "Stage4 Dedup Architect");
+  assert.equal(byId.get(idRun)?.status, "running");
+  assert.equal(byId.get(idIdle)?.role, "Wave31 Verifier");
+  assert.equal(byId.get(idIdle)?.status, "running");
+  assert.equal(snap.runningTools[0]?.target, "Wave31 Verifier");
+  // The incomplete trailing JSON object must be skipped cleanly.
+  assert.ok(!snap.subagents.some(s => s.role === "Truncated Tail Worker"));
+});
+
+test("prefix index preserves invoke_subagent metadata across 2MB tail boundary for reused long-lived subagents", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-hud-prefix-invoke-"));
+  try {
+    const brainDir = path.join(dir, "brain");
+    const cacheDir = path.join(dir, "cache");
+    const convId = "parent-conv-prefix-sub";
+    const subId = "2843e775-39fa-48e5-828b-5b8eeef6d1f2";
+    const logsDir = path.join(brainDir, convId, ".system_generated", "logs");
+    fs.mkdirSync(logsDir, { recursive: true });
+
+    const padding = "x".repeat(4000);
+    const lines = [
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-12-23T01:00:00Z",
+        tool_calls: [{ name: "invoke_subagent", args: { TypeName: '"self"', Role: '"Stage4 Dedup Architect"', Model: '"Gemini Carbon (High)"', Prompt: '"Design dedup"' } }]
+      }),
+      JSON.stringify({
+        type: "GENERIC",
+        status: "DONE",
+        created_at: "2026-12-23T01:00:02Z",
+        content: `Created the following subagent: {\n  "conversationId": "${subId}"\n}`
+      }),
+      // Push the invoke_subagent record past a small maxBytes tail window.
+      ...Array.from({ length: 12 }, (_, idx) => JSON.stringify({ type: "GENERIC", status: "DONE", content: `pad-${idx}-${padding}` })),
+      JSON.stringify({ type: "USER_INPUT", content: "next wave" }),
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        created_at: "2026-12-24T02:00:00Z",
+        tool_calls: [{ name: "send_message", args: { Recipient: JSON.stringify(subId), Message: '"Review Wave 33"' } }]
+      })
+    ];
+    fs.writeFileSync(path.join(logsDir, "transcript.jsonl"), lines.join("\n") + "\n", "utf8");
+
+    const snap = collectActivity(convId, {
+      brainDir,
+      prefixCacheDir: cacheDir,
+      agentState: "tool_use",
+      maxBytes: 8192
+    });
+    assert.ok(snap);
+    assert.equal(snap.runningTools[0]?.name, "Msg");
+    assert.equal(snap.runningTools[0]?.target, "Stage4 Dedup Architect");
+    const architect = snap.subagents.find(s => s.id === subId);
+    assert.ok(architect, JSON.stringify(snap.subagents));
+    assert.equal(architect.role, "Stage4 Dedup Architect");
+    assert.equal(architect.model, "Gemini Carbon (High)");
+    assert.equal(architect.status, "running");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
