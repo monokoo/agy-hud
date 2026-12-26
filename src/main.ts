@@ -778,6 +778,35 @@ function shouldRefreshBeforeRender(cachePath: string, payload: Payload | null, n
   return true;
 }
 
+function writeFileAtomic(filePath: string, data: string): void {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+  const tmpPath = `${filePath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+  try {
+    fs.writeFileSync(tmpPath, data, { encoding: "utf8", mode: 0o600 });
+    fs.chmodSync(tmpPath, 0o600);
+    fs.renameSync(tmpPath, filePath);
+  } catch (error) {
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup errors
+    }
+    throw error;
+  }
+}
+
+function statuslineRefreshStateEqual(
+  a: StatuslineRefreshState | null,
+  b: StatuslineRefreshState
+): boolean {
+  return (
+    a !== null &&
+    a.conversationId === b.conversationId &&
+    a.agentState === b.agentState &&
+    a.lastActivityAt === b.lastActivityAt
+  );
+}
+
 function triggerBackgroundRefreshIfNeeded(
   cachePath: string,
   cache: Cache | null,
@@ -791,7 +820,9 @@ function triggerBackgroundRefreshIfNeeded(
   const prevState = loadRefreshStateWithFallback(quotaCacheReadCandidates());
   const activityRefresh = shouldTriggerActivityRefresh(cache, payload, prevState, now);
   const nextState = mergeStatuslineRefreshState(prevState, payload, activityRefresh, now);
-  saveStatuslineRefreshState(statePath, nextState);
+  if (!statePath || !fs.existsSync(statePath) || !statuslineRefreshStateEqual(prevState, nextState)) {
+    saveStatuslineRefreshState(statePath, nextState);
+  }
 
   const lockPath = cachePath + ".lock";
   const lockToken = randomUUID();
@@ -957,10 +988,8 @@ function takeUsageLock(lockPath: string, token: string, now: Date): boolean {
 
 function saveUsageCache(cachePath: string, quota: Record<string, CachedQuotaBucket>, timestamp: Date = new Date()): RefreshResult {
   try {
-    fs.mkdirSync(path.dirname(cachePath), { recursive: true, mode: 0o700 });
     const cache: Cache = { timestamp: timestamp.toISOString(), source: "usage", models: {}, quota };
-    fs.writeFileSync(cachePath, `${JSON.stringify(cache, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
-    fs.chmodSync(cachePath, 0o600);
+    writeFileAtomic(cachePath, `${JSON.stringify(cache, null, 2)}\n`);
   } catch (error) {
     return { ok: false, message: `Could not write the quota cache: ${error instanceof Error ? error.message : String(error)}` };
   }
@@ -1082,8 +1111,7 @@ function readRejectionMarker(cachePath: string): RejectionMarker | null {
 
 function writeRejectionMarker(cachePath: string, marker: RejectionMarker): void {
   const markerPath = authRejectedPath(cachePath);
-  fs.mkdirSync(path.dirname(markerPath), { recursive: true, mode: 0o700 });
-  fs.writeFileSync(markerPath, `${JSON.stringify(marker)}\n`, { encoding: "utf8", mode: 0o600 });
+  writeFileAtomic(markerPath, `${JSON.stringify(marker)}\n`);
 }
 
 function authRejectedFor(cachePath: string, cliVersion: string): boolean {
@@ -1123,6 +1151,9 @@ function recordUsageOutcome(cachePath: string, cliVersion: string, ok: boolean):
   }
   try {
     if (ok) {
+      if (marker.usageFailures === undefined && marker.usageRetryAt === undefined) {
+        return;
+      }
       writeRejectionMarker(cachePath, {
         cliVersion: marker.cliVersion,
         ...(marker.cliVersions ? { cliVersions: marker.cliVersions } : {}),
@@ -1186,8 +1217,7 @@ function saveStatuslineRefreshState(statePath: string, state: StatuslineRefreshS
   try {
     // The cache dir holds quota data and this file records the conversation id and agent state, so
     // keep both private rather than leaving them world-readable under the default umask.
-    fs.mkdirSync(path.dirname(statePath), { recursive: true, mode: 0o700 });
-    fs.writeFileSync(statePath, `${JSON.stringify(state, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+    writeFileAtomic(statePath, `${JSON.stringify(state, null, 2)}\n`);
   } catch {
     // ignore
   }

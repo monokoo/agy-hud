@@ -3,6 +3,7 @@ import http from "node:http";
 import https from "node:https";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 
 // Wall-clock limit for one loopback request, from connect to the end of the reply. A socket
 // inactivity timeout is not enough: a TLS handshake that stalls is measured at about twice it.
@@ -350,9 +351,23 @@ function defaultRuntime(): ProbeRuntime {
       encoding: "utf8", timeout: effectiveTimeoutMs(timeoutMs, discoveryCommandTimeoutMs)
     }),
     // The cache carries a masked email, plan name, and per-model quota, so keep it private instead
-    // of leaving it world-readable under the default umask.
-    writeFile: (filePath: string, data: string) =>
-      fs.writeFileSync(filePath, data, { encoding: "utf8", mode: 0o600 }),
+    // of leaving it world-readable under the default umask. Write via temp+rename so concurrent
+    // status-line renders never observe a truncated file.
+    writeFile: (filePath: string, data: string) => {
+      const tmpPath = `${filePath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+      try {
+        fs.writeFileSync(tmpPath, data, { encoding: "utf8", mode: 0o600 });
+        fs.chmodSync(tmpPath, 0o600);
+        fs.renameSync(tmpPath, filePath);
+      } catch (error) {
+        try {
+          fs.unlinkSync(tmpPath);
+        } catch {
+          // ignore
+        }
+        throw error;
+      }
+    },
     mkdir: (dirPath: string) => fs.mkdirSync(dirPath, { recursive: true, mode: 0o700 })
   };
 }

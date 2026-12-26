@@ -168,7 +168,7 @@ var import_node_fs10 = __toESM(require("node:fs"));
 var import_node_os6 = __toESM(require("node:os"));
 var import_node_path9 = __toESM(require("node:path"));
 var import_node_child_process3 = require("node:child_process");
-var import_node_crypto = require("node:crypto");
+var import_node_crypto2 = require("node:crypto");
 
 // src/config.ts
 var import_node_fs = __toESM(require("node:fs"));
@@ -353,6 +353,7 @@ var import_node_http = __toESM(require("node:http"));
 var import_node_https = __toESM(require("node:https"));
 var import_node_path = __toESM(require("node:path"));
 var import_node_child_process = require("node:child_process");
+var import_node_crypto = require("node:crypto");
 var loopbackRequestTimeoutMs = 1500;
 var discoveryCommandTimeoutMs = 1e3;
 var probeAuthRejected = /* @__PURE__ */ Symbol("agy-hud.probeAuthRejected");
@@ -618,8 +619,22 @@ function defaultRuntime() {
       timeout: effectiveTimeoutMs(timeoutMs, discoveryCommandTimeoutMs)
     }),
     // The cache carries a masked email, plan name, and per-model quota, so keep it private instead
-    // of leaving it world-readable under the default umask.
-    writeFile: (filePath, data) => import_node_fs3.default.writeFileSync(filePath, data, { encoding: "utf8", mode: 384 }),
+    // of leaving it world-readable under the default umask. Write via temp+rename so concurrent
+    // status-line renders never observe a truncated file.
+    writeFile: (filePath, data) => {
+      const tmpPath = `${filePath}.${process.pid}.${(0, import_node_crypto.randomUUID)().slice(0, 8)}.tmp`;
+      try {
+        import_node_fs3.default.writeFileSync(tmpPath, data, { encoding: "utf8", mode: 384 });
+        import_node_fs3.default.chmodSync(tmpPath, 384);
+        import_node_fs3.default.renameSync(tmpPath, filePath);
+      } catch (error) {
+        try {
+          import_node_fs3.default.unlinkSync(tmpPath);
+        } catch {
+        }
+        throw error;
+      }
+    },
     mkdir: (dirPath) => import_node_fs3.default.mkdirSync(dirPath, { recursive: true, mode: 448 })
   };
 }
@@ -5637,15 +5652,35 @@ function shouldRefreshBeforeRender(cachePath, payload, now) {
   }
   return true;
 }
+function writeFileAtomic(filePath, data) {
+  import_node_fs10.default.mkdirSync(import_node_path9.default.dirname(filePath), { recursive: true, mode: 448 });
+  const tmpPath = `${filePath}.${process.pid}.${(0, import_node_crypto2.randomUUID)().slice(0, 8)}.tmp`;
+  try {
+    import_node_fs10.default.writeFileSync(tmpPath, data, { encoding: "utf8", mode: 384 });
+    import_node_fs10.default.chmodSync(tmpPath, 384);
+    import_node_fs10.default.renameSync(tmpPath, filePath);
+  } catch (error) {
+    try {
+      import_node_fs10.default.unlinkSync(tmpPath);
+    } catch {
+    }
+    throw error;
+  }
+}
+function statuslineRefreshStateEqual(a, b) {
+  return a !== null && a.conversationId === b.conversationId && a.agentState === b.agentState && a.lastActivityAt === b.lastActivityAt;
+}
 function triggerBackgroundRefreshIfNeeded(cachePath, cache, payload = null, repairRefresh = false, cliVersion = "", probeRejected = false) {
   const now = /* @__PURE__ */ new Date();
   const statePath = refreshStatePath(cachePath);
   const prevState = loadRefreshStateWithFallback(quotaCacheReadCandidates());
   const activityRefresh = shouldTriggerActivityRefresh(cache, payload, prevState, now);
   const nextState = mergeStatuslineRefreshState(prevState, payload, activityRefresh, now);
-  saveStatuslineRefreshState(statePath, nextState);
+  if (!statePath || !import_node_fs10.default.existsSync(statePath) || !statuslineRefreshStateEqual(prevState, nextState)) {
+    saveStatuslineRefreshState(statePath, nextState);
+  }
   const lockPath = cachePath + ".lock";
-  const lockToken = (0, import_node_crypto.randomUUID)();
+  const lockToken = (0, import_node_crypto2.randomUUID)();
   if (probeRejected) {
     if (usageRefreshDue(cache, payload, prevState, readRejectionMarker(cachePath), now) && takeUsageLock(lockPath, lockToken, now)) {
       spawnQuotaRefresh(cliVersion, lockToken);
@@ -5774,11 +5809,9 @@ function takeUsageLock(lockPath, token, now) {
 }
 function saveUsageCache(cachePath, quota, timestamp = /* @__PURE__ */ new Date()) {
   try {
-    import_node_fs10.default.mkdirSync(import_node_path9.default.dirname(cachePath), { recursive: true, mode: 448 });
     const cache = { timestamp: timestamp.toISOString(), source: "usage", models: {}, quota };
-    import_node_fs10.default.writeFileSync(cachePath, `${JSON.stringify(cache, null, 2)}
-`, { encoding: "utf8", mode: 384 });
-    import_node_fs10.default.chmodSync(cachePath, 384);
+    writeFileAtomic(cachePath, `${JSON.stringify(cache, null, 2)}
+`);
   } catch (error) {
     return { ok: false, message: `Could not write the quota cache: ${error instanceof Error ? error.message : String(error)}` };
   }
@@ -5873,9 +5906,8 @@ function readRejectionMarker(cachePath) {
 }
 function writeRejectionMarker(cachePath, marker) {
   const markerPath = authRejectedPath(cachePath);
-  import_node_fs10.default.mkdirSync(import_node_path9.default.dirname(markerPath), { recursive: true, mode: 448 });
-  import_node_fs10.default.writeFileSync(markerPath, `${JSON.stringify(marker)}
-`, { encoding: "utf8", mode: 384 });
+  writeFileAtomic(markerPath, `${JSON.stringify(marker)}
+`);
 }
 function authRejectedFor(cachePath, cliVersion) {
   return markerHasVersion(readRejectionMarker(cachePath), cliVersion);
@@ -5910,6 +5942,9 @@ function recordUsageOutcome(cachePath, cliVersion, ok) {
   }
   try {
     if (ok) {
+      if (marker.usageFailures === void 0 && marker.usageRetryAt === void 0) {
+        return;
+      }
       writeRejectionMarker(cachePath, {
         cliVersion: marker.cliVersion,
         ...marker.cliVersions ? { cliVersions: marker.cliVersions } : {},
@@ -5962,9 +5997,8 @@ function saveStatuslineRefreshState(statePath, state2) {
     return;
   }
   try {
-    import_node_fs10.default.mkdirSync(import_node_path9.default.dirname(statePath), { recursive: true, mode: 448 });
-    import_node_fs10.default.writeFileSync(statePath, `${JSON.stringify(state2, null, 2)}
-`, { encoding: "utf8", mode: 384 });
+    writeFileAtomic(statePath, `${JSON.stringify(state2, null, 2)}
+`);
   } catch {
   }
 }

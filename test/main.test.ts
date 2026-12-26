@@ -1731,3 +1731,67 @@ test("a background refresh runs /usage only while it still owns the lock", async
   assert.equal(winner.code, 0);
   assert.equal(fs.existsSync(firstLock), false);
 });
+
+test("a healthy /usage refresh skips rewriting auth-rejected.json, and cache writes replace files atomically", async () => {
+  const fixture = homeFixture();
+  writeAuthRejected(fixture, "1.2.11");
+  const markerPath = authRejectedPath(fixture);
+  const past = new Date(Date.now() - 60_000);
+  fs.utimesSync(markerPath, past, past);
+  const beforeMarkerStat = fs.statSync(markerPath);
+
+  writeUsageCache(fixture.writePath, 10 * 60_000);
+  const beforeCacheIno = fs.statSync(fixture.writePath).ino;
+
+  const okRun = await runQuotaRefresh(fixture, ["--cli-version", "1.2.11"], rejected, usageOk);
+  assert.equal(okRun.code, 0);
+
+  // Healthy marker (no usageFailures / usageRetryAt) must not be touched or truncated on success.
+  const afterMarkerStat = fs.statSync(markerPath);
+  assert.equal(afterMarkerStat.ino, beforeMarkerStat.ino);
+  assert.equal(afterMarkerStat.mtimeMs, beforeMarkerStat.mtimeMs);
+
+  // quota_cache.json is replaced via atomic temp+rename (new inode, 0600 permissions, no leftover .tmp).
+  const afterCacheStat = fs.statSync(fixture.writePath);
+  assert.notEqual(afterCacheStat.ino, beforeCacheIno);
+  assert.equal(afterCacheStat.mode & 0o777, 0o600);
+  const leftoverTmps = fs.readdirSync(path.dirname(fixture.writePath)).filter(name => name.endsWith(".tmp"));
+  assert.deepEqual(leftoverTmps, []);
+
+  // When usageFailures is set, a subsequent success clears it atomically via rename (new inode, 0600).
+  fs.writeFileSync(markerPath, JSON.stringify({ cliVersion: "1.2.11", usageFailures: 2, usageRetryAt: new Date(Date.now() - 1000).toISOString() }));
+  const failedIno = fs.statSync(markerPath).ino;
+  const recoverRun = await runQuotaRefresh(fixture, ["--cli-version", "1.2.11"], rejected, usageOk);
+  assert.equal(recoverRun.code, 0);
+  assert.notEqual(fs.statSync(markerPath).ino, failedIno);
+  assert.equal(fs.statSync(markerPath).mode & 0o777, 0o600);
+  assert.equal(readMarker(fixture).usageFailures, undefined);
+});
+
+test("repeated statusline redraws in the same state skip rewriting statusline.json while state changes rewrite atomically", async () => {
+  const fixture = homeFixture();
+  writeUsageCache(fixture.writePath, 10_000);
+  writeAuthRejected(fixture, "1.2.11");
+  const statePath = `${fixture.writePath}.statusline.json`;
+
+  await runStatuslineInHome(fixture, versionedPayload("1.2.11", "working"));
+  assert.equal(fs.existsSync(statePath), true);
+  const past = new Date(Date.now() - 60_000);
+  fs.utimesSync(statePath, past, past);
+  const before = fs.statSync(statePath);
+
+  // Same conversationId + same agentState with an existing valid primary state file: skip disk write.
+  await runStatuslineInHome(fixture, versionedPayload("1.2.11", "working"));
+  const same = fs.statSync(statePath);
+  assert.equal(same.ino, before.ino);
+  assert.equal(same.mtimeMs, before.mtimeMs);
+
+  // Transition to idle: writes atomically (new inode, 0600 permissions, no leftover .tmp).
+  await runStatuslineInHome(fixture, versionedPayload("1.2.11", "idle"));
+  const changed = fs.statSync(statePath);
+  assert.notEqual(changed.ino, before.ino);
+  assert.equal(changed.mode & 0o777, 0o600);
+  assert.equal(JSON.parse(fs.readFileSync(statePath, "utf8")).agentState, "idle");
+  const leftoverTmps = fs.readdirSync(path.dirname(statePath)).filter(name => name.endsWith(".tmp"));
+  assert.deepEqual(leftoverTmps, []);
+});
