@@ -1795,3 +1795,91 @@ test("repeated statusline redraws in the same state skip rewriting statusline.js
   const leftoverTmps = fs.readdirSync(path.dirname(statePath)).filter(name => name.endsWith(".tmp"));
   assert.deepEqual(leftoverTmps, []);
 });
+
+test("multi-session statusline redraws avoid ping-pong rewrites and isolate per-session working->idle transitions", async () => {
+  const fixture = homeFixture();
+  writeUsageCache(fixture.writePath, 10_000);
+  writeAuthRejected(fixture, "1.2.11");
+  const statePath = `${fixture.writePath}.statusline.json`;
+
+  const payloadFor = (convId: string, agentState: string) => JSON.stringify({
+    cwd: "agy-hud",
+    version: "1.2.11",
+    conversation_id: convId,
+    model: { display_name: "Gemini 3.5 Flash (Medium)" },
+    context_window: { used_percentage: 12 },
+    agent_state: agentState,
+    plan_tier: "Google AI Pro",
+    terminal_width: 120
+  });
+
+  // Session A is working, Session B is idle.
+  await runStatuslineInHome(fixture, payloadFor("conv-a", "working"));
+  await runStatuslineInHome(fixture, payloadFor("conv-b", "idle"));
+
+  const past = new Date(Date.now() - 60_000);
+  fs.utimesSync(statePath, past, past);
+  const stable = fs.statSync(statePath);
+
+  // Alternating redraws in unchanged states must NOT ping-pong rewrite statusline.json.
+  await runStatuslineInHome(fixture, payloadFor("conv-a", "working"));
+  await runStatuslineInHome(fixture, payloadFor("conv-b", "idle"));
+  const afterPingPong = fs.statSync(statePath);
+  assert.equal(afterPingPong.ino, stable.ino);
+  assert.equal(afterPingPong.mtimeMs, stable.mtimeMs);
+
+  // Session A's working state was not clobbered by Session B, so Session A settling to idle triggers refresh.
+  const stateBeforeSettle = JSON.parse(fs.readFileSync(statePath, "utf8"));
+  assert.equal(stateBeforeSettle.sessions?.["conv-a"]?.agentState, "working");
+  assert.equal(stateBeforeSettle.sessions?.["conv-b"]?.agentState, "idle");
+
+  // Session B staying idle while Session A was working must NOT have triggered a same-frame refresh on B.
+  let sameFrameCalledForB = false;
+  await runInHome(fixture, () => runCli(["statusline"], {
+    stdin: Readable.from([payloadFor("conv-b", "idle")]),
+    stdout: () => {},
+    stderr: () => {},
+    refreshQuota: async () => {
+      sameFrameCalledForB = true;
+      return { ok: true, message: "refreshed" };
+    }
+  }));
+  assert.equal(sameFrameCalledForB, false);
+});
+
+test("quota refresh sweeps stale .tmp files and orphaned activity-index caches", async () => {
+  const fixture = homeFixture();
+  const cacheDir = path.dirname(fixture.writePath);
+  const indexDir = path.join(cacheDir, "activity-index");
+  fs.mkdirSync(indexDir, { recursive: true });
+
+  const oldTime = new Date(Date.now() - 10 * 60 * 1000);
+  const staleRootTmp = path.join(cacheDir, "quota_cache.json.statusline.json.123.deadbeef.tmp");
+  const freshRootTmp = path.join(cacheDir, "quota_cache.json.statusline.json.456.cafebabe.tmp");
+  const staleIndexTmp = path.join(indexDir, "conv-old.json.999.tmp");
+  const orphanIndex = path.join(indexDir, "deleted-conv-id.json");
+  const liveConvId = "live-conv-123";
+  const liveTranscript = path.join(fixture.home, ".gemini", "antigravity-cli", "brain", liveConvId, ".system_generated", "logs", "transcript.jsonl");
+  fs.mkdirSync(path.dirname(liveTranscript), { recursive: true });
+  fs.writeFileSync(liveTranscript, "{}\n");
+  const liveIndex = path.join(indexDir, `${liveConvId}.json`);
+
+  for (const p of [staleRootTmp, freshRootTmp, staleIndexTmp, orphanIndex, liveIndex]) {
+    fs.writeFileSync(p, "{}");
+  }
+  for (const p of [staleRootTmp, staleIndexTmp, orphanIndex]) {
+    fs.utimesSync(p, oldTime, oldTime);
+  }
+
+  await runInHome(fixture, () => runCli(["quota", "refresh"], {
+    stdout: () => {},
+    stderr: () => {},
+    refreshQuota: async () => ({ ok: true, message: "ok" })
+  }));
+
+  assert.equal(fs.existsSync(staleRootTmp), false, "stale root .tmp must be swept");
+  assert.equal(fs.existsSync(freshRootTmp), true, "fresh in-flight .tmp must be kept");
+  assert.equal(fs.existsSync(staleIndexTmp), false, "stale activity-index .tmp must be swept");
+  assert.equal(fs.existsSync(orphanIndex), false, "orphaned activity-index json must be swept");
+  assert.equal(fs.existsSync(liveIndex), true, "active session activity-index json must be kept");
+});

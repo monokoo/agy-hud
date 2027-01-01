@@ -52,7 +52,7 @@ test("parseTranscriptActivity detects running tools, completed counts, skills, m
   ]);
   assert.deepEqual(active.completedTools, [
     { name: "Read", count: 2 },
-    { name: "memory:search_nodes", count: 1 },
+    { name: "MCP", count: 1 },
     { name: "Bash", count: 1 }
   ]);
   assert.deepEqual(active.skills, ["commit"]);
@@ -73,7 +73,7 @@ test("parseTranscriptActivity detects running tools, completed counts, skills, m
   assert.deepEqual(idle.runningTools, []);
   assert.deepEqual(idle.completedTools, [
     { name: "Read", count: 2 },
-    { name: "memory:search_nodes", count: 1 },
+    { name: "MCP", count: 1 },
     { name: "Bash", count: 1 },
     { name: "Edit", count: 1 }
   ]);
@@ -395,9 +395,10 @@ test("parseTranscriptActivity detects lazy call_mcp_tool/resources, friendly swa
   // Stable first-seen order without reshuffling on repeat calls.
   assert.deepEqual(snap.mcps, ["codegraph", "gitnexus", "docs"]);
   const toolNames = new Map(snap.completedTools.map(t => [t.name, t.count]));
-  assert.equal(toolNames.get("codegraph:impact"), 1);
-  assert.equal(toolNames.get("gitnexus:impact"), 1);
-  assert.equal(toolNames.get("docs:resource"), 1);
+  assert.equal(toolNames.get("MCP"), 3);
+  assert.equal(toolNames.get("codegraph:impact"), undefined);
+  assert.equal(toolNames.get("gitnexus:impact"), undefined);
+  assert.equal(toolNames.get("docs:resource"), undefined);
   assert.equal(toolNames.get("Swarm"), 2);
   assert.equal(toolNames.get("Board"), 1);
   assert.equal(toolNames.get("Post"), 1);
@@ -417,6 +418,69 @@ test("parseTranscriptActivity detects lazy call_mcp_tool/resources, friendly swa
   assert.equal(wa?.status, "running");
   assert.equal(wb?.model, "Gemini 3.8 Flash (Low)");
   assert.equal(wb?.status, "completed");
+});
+
+test("parseTranscriptActivity keeps specific server:tool while running, rolls completed MCP calls into MCP, rolls back GENERIC INVALID, and clears stale running subagents on CHECKPOINT", () => {
+  const transcript = [
+    line({ step_index: 0, type: "USER_INPUT", content: "<USER_REQUEST>investigate trace</USER_REQUEST>" }),
+    line({
+      step_index: 1,
+      type: "PLANNER_RESPONSE",
+      created_at: "2026-12-08T11:38:00Z",
+      tool_calls: [
+        { name: "swarm", args: { action: '"add"', name: '"verifier"', brief: '"Verify patch"' } },
+        { name: "invoke_subagent", args: { TypeName: '"research"', Role: '"Bad Args"', Prompt: '"x"' } }
+      ]
+    }),
+    line({
+      step_index: 2,
+      type: "GENERIC",
+      status: "DONE",
+      created_at: "2026-12-08T11:38:02Z",
+      content: '{"status":"added","name":"verifier","model":"gemini-4-neon-high","conversation_id":"swarm-verifier-1"}'
+    }),
+    line({
+      step_index: 3,
+      type: "GENERIC",
+      status: "INVALID",
+      created_at: "2026-12-08T11:38:03Z",
+      error: "invalid arguments:\n- missing property 'Prompt'",
+      content: "Error invalid tool call: invalid arguments"
+    }),
+    // Compaction happens much later; stale running verifier from before compaction must settle.
+    line({
+      step_index: 4,
+      type: "CHECKPOINT",
+      status: "DONE",
+      created_at: "2026-12-30T08:28:33Z",
+      content: "# Resuming from a compaction"
+    }),
+    line({
+      step_index: 5,
+      type: "PLANNER_RESPONSE",
+      created_at: "2026-12-30T08:30:00Z",
+      tool_calls: [
+        { name: "call_mcp_tool", args: { ServerName: '"trace-tools"', ToolName: '"get_span_detail"', Arguments: "{}" } },
+        { name: "call_mcp_tool", args: { ServerName: '"trace-tools"', ToolName: '"query_logs"', Arguments: "{}" } }
+      ]
+    }),
+    line({ step_index: 6, type: "GENERIC", status: "DONE", content: "span detail" })
+  ].join("\n");
+
+  const snap = parseTranscriptActivity(transcript, { agentState: "tool_use", toolsScope: "session" });
+  // INVALID invoke_subagent was rolled back; pre-checkpoint running verifier was marked completed.
+  assert.equal(snap.subagents.length, 1);
+  assert.equal(snap.subagents[0].role, "verifier");
+  assert.equal(snap.subagents[0].status, "completed");
+
+  // Completed MCP tool rolls up into MCP ×1, while in-flight MCP tool keeps its specific label.
+  const completed = new Map(snap.completedTools.map(t => [t.name, t.count]));
+  assert.equal(completed.get("MCP"), 1);
+  assert.equal(completed.get("trace-tools:get_span_detail"), undefined);
+  assert.deepEqual(snap.runningTools, [
+    { name: "trace-tools:query_logs", rawName: "call_mcp_tool", target: undefined }
+  ]);
+  assert.deepEqual(snap.mcps, ["trace-tools"]);
 });
 
 test("parseTranscriptActivity drops failed swarm add/invoke_subagent and handles switched model + long-error timestamps", () => {
@@ -751,9 +815,7 @@ test("parseTranscriptActivity keeps stable first-seen order for tools/skills/mcp
   assert.deepEqual(snap.mcps, ["mcp-1", "mcp-2"]);
   assert.deepEqual(snap.completedTools, [
     { name: "Read", count: 3 },
-    { name: "mcp-1:a", count: 1 },
-    { name: "mcp-2:b", count: 1 },
-    { name: "mcp-1:c", count: 1 }
+    { name: "MCP", count: 3 }
   ]);
 });
 

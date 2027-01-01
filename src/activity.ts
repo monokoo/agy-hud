@@ -98,7 +98,7 @@ function extractCreatedAtMs(line: string, head: string = line.slice(0, 260)): nu
 }
 
 function isGenericError(head: string): boolean {
-  return /"status"\s*:\s*"ERROR"/.test(head);
+  return /"status"\s*:\s*"(?:ERROR|INVALID)"/.test(head);
 }
 
 function shortenPathsInText(text: string): string {
@@ -711,13 +711,41 @@ function loadPrefixCache(cachePath: string): PrefixIndex | null {
   return null;
 }
 
-function savePrefixCache(cachePath: string, data: PrefixIndex): void {
+const staleTmpMs = 5 * 60 * 1000;
+
+function sweepStaleTmpInDir(dirPath: string): void {
   try {
-    fs.mkdirSync(path.dirname(cachePath), { recursive: true, mode: 0o700 });
-    const tmpPath = `${cachePath}.${process.pid}.tmp`;
+    const cutoff = Date.now() - staleTmpMs;
+    for (const entry of fs.readdirSync(dirPath)) {
+      if (!entry.endsWith(".tmp")) continue;
+      const fullPath = path.join(dirPath, entry);
+      try {
+        if (fs.statSync(fullPath).mtimeMs < cutoff) {
+          fs.unlinkSync(fullPath);
+        }
+      } catch {
+        // ignore concurrent removal
+      }
+    }
+  } catch {
+    // ignore missing or unreadable dir
+  }
+}
+
+function savePrefixCache(cachePath: string, data: PrefixIndex): void {
+  const dirPath = path.dirname(cachePath);
+  const tmpPath = `${cachePath}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+  try {
+    fs.mkdirSync(dirPath, { recursive: true, mode: 0o700 });
     fs.writeFileSync(tmpPath, JSON.stringify(data), { encoding: "utf8", mode: 0o600 });
     fs.renameSync(tmpPath, cachePath);
+    sweepStaleTmpInDir(dirPath);
   } catch {
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup errors
+    }
     // Cache writes are best-effort; never fail HUD rendering.
   }
 }
@@ -1294,7 +1322,11 @@ function parseTranscriptActivityInternal(
   const recordCompleted = (tc: RawToolCall) => {
     const rawName = typeof tc.name === "string" ? tc.name.replace(/^default_api:/, "") : "";
     if (!rawName || rawName === "update_steps") return;
-    const label = displayToolName(rawName, knownServers, tc.args);
+    // Completed MCP calls roll up into a single compact "MCP" counter on the Tools line while the
+    // MCPs line lists the distinct servers; running MCP calls still display their specific server:tool.
+    const label = extractMcpServer(rawName, knownServers, tc.args)
+      ? "MCP"
+      : displayToolName(rawName, knownServers, tc.args);
     counts.set(label, (counts.get(label) ?? 0) + 1);
   };
 
@@ -1680,6 +1712,16 @@ function parseTranscriptActivityInternal(
       }
       skillSet.clear();
       mcpSet.clear();
+      const checkpointTs = extractCreatedAtMs(line, head);
+      for (const sub of trackedSubagents) {
+        if (sub.status === "running") {
+          sub.status = "completed";
+          if (sub.endedAtMs === undefined && checkpointTs !== undefined) {
+            sub.endedAtMs = checkpointTs;
+          }
+        }
+      }
+      latestTruncatedStatus = null;
       sawCheckpoint = true;
       continue;
     }

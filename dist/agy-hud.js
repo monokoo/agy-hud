@@ -1237,7 +1237,7 @@ function extractCreatedAtMs(line, head = line.slice(0, 260)) {
   return tailMatch ? parseIsoMs(tailMatch[1]) : void 0;
 }
 function isGenericError(head) {
-  return /"status"\s*:\s*"ERROR"/.test(head);
+  return /"status"\s*:\s*"(?:ERROR|INVALID)"/.test(head);
 }
 function shortenPathsInText(text) {
   return text.replace(/(?:~|\/[A-Za-z0-9._-]+)(?:\/[A-Za-z0-9._-]+)+/g, (match) => {
@@ -1747,13 +1747,36 @@ function loadPrefixCache(cachePath) {
   }
   return null;
 }
-function savePrefixCache(cachePath, data) {
+var staleTmpMs = 5 * 60 * 1e3;
+function sweepStaleTmpInDir(dirPath) {
   try {
-    import_node_fs7.default.mkdirSync(import_node_path5.default.dirname(cachePath), { recursive: true, mode: 448 });
-    const tmpPath = `${cachePath}.${process.pid}.tmp`;
+    const cutoff = Date.now() - staleTmpMs;
+    for (const entry of import_node_fs7.default.readdirSync(dirPath)) {
+      if (!entry.endsWith(".tmp")) continue;
+      const fullPath = import_node_path5.default.join(dirPath, entry);
+      try {
+        if (import_node_fs7.default.statSync(fullPath).mtimeMs < cutoff) {
+          import_node_fs7.default.unlinkSync(fullPath);
+        }
+      } catch {
+      }
+    }
+  } catch {
+  }
+}
+function savePrefixCache(cachePath, data) {
+  const dirPath = import_node_path5.default.dirname(cachePath);
+  const tmpPath = `${cachePath}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+  try {
+    import_node_fs7.default.mkdirSync(dirPath, { recursive: true, mode: 448 });
     import_node_fs7.default.writeFileSync(tmpPath, JSON.stringify(data), { encoding: "utf8", mode: 384 });
     import_node_fs7.default.renameSync(tmpPath, cachePath);
+    sweepStaleTmpInDir(dirPath);
   } catch {
+    try {
+      import_node_fs7.default.unlinkSync(tmpPath);
+    } catch {
+    }
   }
 }
 var prefixNeedles = [
@@ -2204,7 +2227,7 @@ function parseTranscriptActivityInternal(text, opts = {}) {
   const recordCompleted = (tc) => {
     const rawName = typeof tc.name === "string" ? tc.name.replace(/^default_api:/, "") : "";
     if (!rawName || rawName === "update_steps") return;
-    const label = displayToolName(rawName, knownServers, tc.args);
+    const label = extractMcpServer(rawName, knownServers, tc.args) ? "MCP" : displayToolName(rawName, knownServers, tc.args);
     counts.set(label, (counts.get(label) ?? 0) + 1);
   };
   const inspectMetadata = (tc, createdAtMs) => {
@@ -2541,6 +2564,16 @@ function parseTranscriptActivityInternal(text, opts = {}) {
       }
       skillSet.clear();
       mcpSet.clear();
+      const checkpointTs = extractCreatedAtMs(line, head);
+      for (const sub of trackedSubagents) {
+        if (sub.status === "running") {
+          sub.status = "completed";
+          if (sub.endedAtMs === void 0 && checkpointTs !== void 0) {
+            sub.endedAtMs = checkpointTs;
+          }
+        }
+      }
+      latestTruncatedStatus = null;
       sawCheckpoint = true;
       continue;
     }
@@ -5089,6 +5122,9 @@ var sameFrameRefreshBudgetMs = 2e3;
 var stdinTimeoutMs = 1e3;
 var consumedQuotaRefreshMs = 15 * 1e3;
 var untouchedQuotaRefreshMs = 30 * 1e3;
+var maxTrackedSessions = 16;
+var staleCacheTmpMs = 5 * 60 * 1e3;
+var staleActivityIndexMs = 14 * 24 * 60 * 60 * 1e3;
 function renderStatusline(input, cfg = defaultConfig(), cache = null, tokenMetrics = null, summaryDeps = {}) {
   if (input.trim() === "") {
     return "agy-hud";
@@ -5482,6 +5518,8 @@ async function runCli(args, deps = {}) {
           }
         } catch {
         }
+        const brainDir = deps.summaryBrainDir ?? import_node_path9.default.join(deps.summaryHomedir ?? import_node_os6.default.homedir(), ".gemini", "antigravity-cli", "brain");
+        sweepStaleCacheArtifacts(cachePath, brainDir);
       }
     }
     usage(stderr);
@@ -5688,18 +5726,69 @@ function shouldRefreshBeforeRender(cachePath, payload, now) {
     return false;
   }
   const prevState = loadRefreshStateWithFallback(quotaCacheReadCandidates());
-  const prevAgentState = prevState?.agentState ?? "";
+  const prevSession = resolvePrevSessionState(prevState, safeString(payload.conversation_id));
+  const prevAgentState = prevSession.agentState;
   const agentState = normalizeAgentState(payload.agent_state);
   if (agentState !== "idle" || prevAgentState === "" || prevAgentState === "idle") {
     return false;
   }
-  if (prevState?.lastActivityAt) {
-    const last = new Date(prevState.lastActivityAt);
+  if (prevSession.lastActivityAt) {
+    const last = new Date(prevSession.lastActivityAt);
     if (!Number.isNaN(last.getTime()) && now.getTime() - last.getTime() < 5 * 1e3) {
       return false;
     }
   }
   return true;
+}
+function sweepStaleTempFiles(dirPath, nowMs) {
+  try {
+    const cutoff = nowMs - staleCacheTmpMs;
+    for (const entry of import_node_fs10.default.readdirSync(dirPath)) {
+      if (!entry.endsWith(".tmp")) continue;
+      const fullPath = import_node_path9.default.join(dirPath, entry);
+      try {
+        if (import_node_fs10.default.statSync(fullPath).mtimeMs < cutoff) {
+          import_node_fs10.default.unlinkSync(fullPath);
+        }
+      } catch {
+      }
+    }
+  } catch {
+  }
+}
+function sweepStaleCacheArtifacts(cachePath, brainDir, nowMs = Date.now()) {
+  if (cachePath === "") return;
+  const cacheDir = import_node_path9.default.dirname(cachePath);
+  sweepStaleTempFiles(cacheDir, nowMs);
+  const indexDir = import_node_path9.default.join(cacheDir, "activity-index");
+  sweepStaleTempFiles(indexDir, nowMs);
+  try {
+    const brainExists = brainDir !== "" && import_node_fs10.default.existsSync(brainDir);
+    const expireCutoff = nowMs - staleActivityIndexMs;
+    const orphanGraceCutoff = nowMs - staleCacheTmpMs;
+    for (const entry of import_node_fs10.default.readdirSync(indexDir)) {
+      if (!entry.endsWith(".json")) continue;
+      const fullPath = import_node_path9.default.join(indexDir, entry);
+      try {
+        const stat = import_node_fs10.default.statSync(fullPath);
+        if (stat.mtimeMs < expireCutoff) {
+          import_node_fs10.default.unlinkSync(fullPath);
+          continue;
+        }
+        if (brainExists && stat.mtimeMs < orphanGraceCutoff) {
+          const convId = entry.slice(0, -".json".length);
+          if (safeConversationId.test(convId)) {
+            const transcriptPath = import_node_path9.default.join(brainDir, convId, ".system_generated", "logs", "transcript.jsonl");
+            if (!import_node_fs10.default.existsSync(transcriptPath)) {
+              import_node_fs10.default.unlinkSync(fullPath);
+            }
+          }
+        }
+      } catch {
+      }
+    }
+  } catch {
+  }
 }
 function writeFileAtomic(filePath, data) {
   import_node_fs10.default.mkdirSync(import_node_path9.default.dirname(filePath), { recursive: true, mode: 448 });
@@ -5716,16 +5805,59 @@ function writeFileAtomic(filePath, data) {
     throw error;
   }
 }
-function statuslineRefreshStateEqual(a, b) {
-  return a !== null && a.conversationId === b.conversationId && a.agentState === b.agentState && a.lastActivityAt === b.lastActivityAt;
+function resolvePrevSessionState(prevState, conversationId) {
+  if (!prevState) {
+    return { agentState: "", known: false };
+  }
+  if (prevState.sessions) {
+    if (conversationId !== "" && Object.prototype.hasOwnProperty.call(prevState.sessions, conversationId)) {
+      const entry = prevState.sessions[conversationId];
+      return {
+        agentState: entry.agentState,
+        lastActivityAt: entry.lastActivityAt,
+        known: true
+      };
+    }
+    if (conversationId === "") {
+      return {
+        agentState: prevState.agentState,
+        lastActivityAt: prevState.lastActivityAt,
+        known: prevState.conversationId === ""
+      };
+    }
+    return { agentState: "", known: false };
+  }
+  return {
+    agentState: prevState.agentState,
+    lastActivityAt: prevState.lastActivityAt,
+    known: conversationId !== "" && prevState.conversationId === conversationId
+  };
+}
+function statuslineRefreshStateUnchanged(prevState, payload, activityRefresh) {
+  if (prevState === null || activityRefresh) {
+    return false;
+  }
+  if (!payload) {
+    return true;
+  }
+  const conversationId = safeString(payload.conversation_id);
+  const agentState = normalizeAgentState(payload.agent_state);
+  if (conversationId !== "") {
+    const entry = prevState.sessions && Object.prototype.hasOwnProperty.call(prevState.sessions, conversationId) ? prevState.sessions[conversationId] : void 0;
+    if (entry) {
+      return entry.agentState === agentState;
+    }
+    return prevState.conversationId === conversationId && prevState.agentState === agentState;
+  }
+  return prevState.conversationId === "" && prevState.agentState === agentState;
 }
 function triggerBackgroundRefreshIfNeeded(cachePath, cache, payload = null, repairRefresh = false, cliVersion = "", probeRejected = false) {
   const now = /* @__PURE__ */ new Date();
   const statePath = refreshStatePath(cachePath);
   const prevState = loadRefreshStateWithFallback(quotaCacheReadCandidates());
   const activityRefresh = shouldTriggerActivityRefresh(cache, payload, prevState, now);
-  const nextState = mergeStatuslineRefreshState(prevState, payload, activityRefresh, now);
-  if (!statePath || !import_node_fs10.default.existsSync(statePath) || !statuslineRefreshStateEqual(prevState, nextState)) {
+  if (!statePath || !import_node_fs10.default.existsSync(statePath) || !statuslineRefreshStateUnchanged(prevState, payload, activityRefresh)) {
+    const nextState = mergeStatuslineRefreshState(prevState, payload, activityRefresh, now);
     saveStatuslineRefreshState(statePath, nextState);
   }
   const lockPath = cachePath + ".lock";
@@ -5819,7 +5951,8 @@ function usageRefreshDue(cache, payload, prevState, marker, now) {
     return false;
   }
   const agentState = normalizeAgentState(payload?.agent_state);
-  const prevAgentState = prevState?.agentState ?? "";
+  const prevSession = resolvePrevSessionState(prevState, safeString(payload?.conversation_id));
+  const prevAgentState = prevSession.agentState;
   const isActive = (value) => value !== "" && value !== "idle";
   const active = isActive(agentState) || isActive(prevAgentState);
   const cacheTime = Date.parse(cache?.timestamp ?? "");
@@ -6032,10 +6165,23 @@ function loadStatuslineRefreshState(statePath) {
   try {
     const raw = import_node_fs10.default.readFileSync(statePath, "utf8");
     const parsed = JSON.parse(raw);
+    const sessions = {};
+    if (parsed.sessions && typeof parsed.sessions === "object" && !Array.isArray(parsed.sessions)) {
+      for (const [id, value] of Object.entries(parsed.sessions)) {
+        if (!id || !value || typeof value !== "object" || Array.isArray(value)) continue;
+        const rec = value;
+        sessions[id] = {
+          agentState: typeof rec.agentState === "string" ? rec.agentState : "",
+          ...typeof rec.lastActivityAt === "string" ? { lastActivityAt: rec.lastActivityAt } : {},
+          ...typeof rec.updatedAt === "string" ? { updatedAt: rec.updatedAt } : {}
+        };
+      }
+    }
     return {
       conversationId: typeof parsed.conversationId === "string" ? parsed.conversationId : "",
       agentState: typeof parsed.agentState === "string" ? parsed.agentState : "",
-      lastActivityAt: typeof parsed.lastActivityAt === "string" ? parsed.lastActivityAt : void 0
+      lastActivityAt: typeof parsed.lastActivityAt === "string" ? parsed.lastActivityAt : void 0,
+      ...Object.keys(sessions).length > 0 ? { sessions } : {}
     };
   } catch {
     return null;
@@ -6051,7 +6197,23 @@ function saveStatuslineRefreshState(statePath, state2) {
   } catch {
   }
 }
+function pruneTrackedSessions(sessions) {
+  const entries = Object.entries(sessions);
+  if (entries.length <= maxTrackedSessions) {
+    return sessions;
+  }
+  entries.sort((a, b) => (Date.parse(b[1].updatedAt ?? "") || 0) - (Date.parse(a[1].updatedAt ?? "") || 0));
+  return Object.fromEntries(entries.slice(0, maxTrackedSessions));
+}
 function mergeStatuslineRefreshState(prevState, payload, activityRefresh, now) {
+  const nowIso = now.toISOString();
+  const sessions = prevState?.sessions ? { ...prevState.sessions } : {};
+  if (prevState?.conversationId && !Object.prototype.hasOwnProperty.call(sessions, prevState.conversationId)) {
+    sessions[prevState.conversationId] = {
+      agentState: prevState.agentState,
+      ...prevState.lastActivityAt ? { lastActivityAt: prevState.lastActivityAt } : {}
+    };
+  }
   const next = {
     conversationId: prevState?.conversationId ?? "",
     agentState: prevState?.agentState ?? "",
@@ -6062,7 +6224,19 @@ function mergeStatuslineRefreshState(prevState, payload, activityRefresh, now) {
     next.agentState = normalizeAgentState(payload.agent_state);
   }
   if (activityRefresh) {
-    next.lastActivityAt = now.toISOString();
+    next.lastActivityAt = nowIso;
+  }
+  if (next.conversationId !== "") {
+    const prevEntry = sessions[next.conversationId];
+    sessions[next.conversationId] = {
+      agentState: next.agentState,
+      ...activityRefresh ? { lastActivityAt: nowIso } : prevEntry?.lastActivityAt ? { lastActivityAt: prevEntry.lastActivityAt } : {},
+      updatedAt: nowIso
+    };
+  }
+  const pruned = pruneTrackedSessions(sessions);
+  if (Object.keys(pruned).length > 0) {
+    next.sessions = pruned;
   }
   return next;
 }
@@ -6072,9 +6246,9 @@ function shouldTriggerActivityRefresh(cache, payload, prevState, now) {
   }
   const conversationId = safeString(payload.conversation_id);
   const agentState = normalizeAgentState(payload.agent_state);
-  const prevConversationId = prevState?.conversationId ?? "";
-  const prevAgentState = prevState?.agentState ?? "";
-  const conversationChanged = conversationId !== "" && conversationId !== prevConversationId;
+  const prevSession = resolvePrevSessionState(prevState, conversationId);
+  const prevAgentState = prevSession.agentState;
+  const conversationChanged = conversationId !== "" && !prevSession.known;
   const becameActive = agentState !== "" && agentState !== "idle" && agentState !== prevAgentState;
   const settledAfterActive = agentState === "idle" && prevAgentState !== "" && prevAgentState !== "idle";
   if (settledAfterActive) {
@@ -6086,8 +6260,9 @@ function shouldTriggerActivityRefresh(cache, payload, prevState, now) {
   if (!conversationChanged && !becameActive && !settledAfterActive) {
     return false;
   }
-  if (prevState?.lastActivityAt) {
-    const last = new Date(prevState.lastActivityAt);
+  const lastActivity = prevSession.lastActivityAt ?? prevState?.lastActivityAt;
+  if (lastActivity) {
+    const last = new Date(lastActivity);
     if (!Number.isNaN(last.getTime()) && now.getTime() - last.getTime() < 5 * 1e3) {
       return false;
     }

@@ -15,6 +15,7 @@ import {
   listCustomTitles,
   readFirstUserPrompt,
   resolveTitle,
+  safeConversationId,
   sanitizeTitleText,
   setCustomTitle,
   titlesDir
@@ -35,11 +36,22 @@ export const stdinTimeoutMs = 1000;
 const consumedQuotaRefreshMs = 15 * 1000;
 const untouchedQuotaRefreshMs = 30 * 1000;
 
+interface SessionRefreshState {
+  agentState: string;
+  lastActivityAt?: string;
+  updatedAt?: string;
+}
+
 interface StatuslineRefreshState {
   conversationId: string;
   agentState: string;
   lastActivityAt?: string;
+  sessions?: Record<string, SessionRefreshState>;
 }
+
+const maxTrackedSessions = 16;
+const staleCacheTmpMs = 5 * 60 * 1000;
+const staleActivityIndexMs = 14 * 24 * 60 * 60 * 1000;
 
 export interface SummaryRenderDeps {
   titlesDir?: string;
@@ -533,6 +545,8 @@ export async function runCli(args: string[], deps: CliDeps = {}): Promise<number
         } catch {
           // ignore
         }
+        const brainDir = deps.summaryBrainDir ?? path.join(deps.summaryHomedir ?? os.homedir(), ".gemini", "antigravity-cli", "brain");
+        sweepStaleCacheArtifacts(cachePath, brainDir);
       }
     }
     usage(stderr);
@@ -764,18 +778,75 @@ function shouldRefreshBeforeRender(cachePath: string, payload: Payload | null, n
     return false;
   }
   const prevState = loadRefreshStateWithFallback(quotaCacheReadCandidates());
-  const prevAgentState = prevState?.agentState ?? "";
+  const prevSession = resolvePrevSessionState(prevState, safeString(payload.conversation_id));
+  const prevAgentState = prevSession.agentState;
   const agentState = normalizeAgentState(payload.agent_state);
   if (agentState !== "idle" || prevAgentState === "" || prevAgentState === "idle") {
     return false;
   }
-  if (prevState?.lastActivityAt) {
-    const last = new Date(prevState.lastActivityAt);
+  if (prevSession.lastActivityAt) {
+    const last = new Date(prevSession.lastActivityAt);
     if (!Number.isNaN(last.getTime()) && now.getTime() - last.getTime() < 5 * 1000) {
       return false;
     }
   }
   return true;
+}
+
+function sweepStaleTempFiles(dirPath: string, nowMs: number): void {
+  try {
+    const cutoff = nowMs - staleCacheTmpMs;
+    for (const entry of fs.readdirSync(dirPath)) {
+      if (!entry.endsWith(".tmp")) continue;
+      const fullPath = path.join(dirPath, entry);
+      try {
+        if (fs.statSync(fullPath).mtimeMs < cutoff) {
+          fs.unlinkSync(fullPath);
+        }
+      } catch {
+        // ignore concurrent removal
+      }
+    }
+  } catch {
+    // ignore missing or unreadable dir
+  }
+}
+
+function sweepStaleCacheArtifacts(cachePath: string, brainDir: string, nowMs: number = Date.now()): void {
+  if (cachePath === "") return;
+  const cacheDir = path.dirname(cachePath);
+  sweepStaleTempFiles(cacheDir, nowMs);
+  const indexDir = path.join(cacheDir, "activity-index");
+  sweepStaleTempFiles(indexDir, nowMs);
+  try {
+    const brainExists = brainDir !== "" && fs.existsSync(brainDir);
+    const expireCutoff = nowMs - staleActivityIndexMs;
+    const orphanGraceCutoff = nowMs - staleCacheTmpMs;
+    for (const entry of fs.readdirSync(indexDir)) {
+      if (!entry.endsWith(".json")) continue;
+      const fullPath = path.join(indexDir, entry);
+      try {
+        const stat = fs.statSync(fullPath);
+        if (stat.mtimeMs < expireCutoff) {
+          fs.unlinkSync(fullPath);
+          continue;
+        }
+        if (brainExists && stat.mtimeMs < orphanGraceCutoff) {
+          const convId = entry.slice(0, -".json".length);
+          if (safeConversationId.test(convId)) {
+            const transcriptPath = path.join(brainDir, convId, ".system_generated", "logs", "transcript.jsonl");
+            if (!fs.existsSync(transcriptPath)) {
+              fs.unlinkSync(fullPath);
+            }
+          }
+        }
+      } catch {
+        // ignore concurrent removal
+      }
+    }
+  } catch {
+    // ignore missing activity-index dir
+  }
 }
 
 function writeFileAtomic(filePath: string, data: string): void {
@@ -795,16 +866,61 @@ function writeFileAtomic(filePath: string, data: string): void {
   }
 }
 
-function statuslineRefreshStateEqual(
-  a: StatuslineRefreshState | null,
-  b: StatuslineRefreshState
+function resolvePrevSessionState(
+  prevState: StatuslineRefreshState | null,
+  conversationId: string
+): { agentState: string; lastActivityAt?: string; known: boolean } {
+  if (!prevState) {
+    return { agentState: "", known: false };
+  }
+  if (prevState.sessions) {
+    if (conversationId !== "" && Object.prototype.hasOwnProperty.call(prevState.sessions, conversationId)) {
+      const entry = prevState.sessions[conversationId];
+      return {
+        agentState: entry.agentState,
+        lastActivityAt: entry.lastActivityAt,
+        known: true
+      };
+    }
+    if (conversationId === "") {
+      return {
+        agentState: prevState.agentState,
+        lastActivityAt: prevState.lastActivityAt,
+        known: prevState.conversationId === ""
+      };
+    }
+    return { agentState: "", known: false };
+  }
+  return {
+    agentState: prevState.agentState,
+    lastActivityAt: prevState.lastActivityAt,
+    known: conversationId !== "" && prevState.conversationId === conversationId
+  };
+}
+
+function statuslineRefreshStateUnchanged(
+  prevState: StatuslineRefreshState | null,
+  payload: Payload | null,
+  activityRefresh: boolean
 ): boolean {
-  return (
-    a !== null &&
-    a.conversationId === b.conversationId &&
-    a.agentState === b.agentState &&
-    a.lastActivityAt === b.lastActivityAt
-  );
+  if (prevState === null || activityRefresh) {
+    return false;
+  }
+  if (!payload) {
+    return true;
+  }
+  const conversationId = safeString(payload.conversation_id);
+  const agentState = normalizeAgentState(payload.agent_state);
+  if (conversationId !== "") {
+    const entry = prevState.sessions && Object.prototype.hasOwnProperty.call(prevState.sessions, conversationId)
+      ? prevState.sessions[conversationId]
+      : undefined;
+    if (entry) {
+      return entry.agentState === agentState;
+    }
+    return prevState.conversationId === conversationId && prevState.agentState === agentState;
+  }
+  return prevState.conversationId === "" && prevState.agentState === agentState;
 }
 
 function triggerBackgroundRefreshIfNeeded(
@@ -819,8 +935,8 @@ function triggerBackgroundRefreshIfNeeded(
   const statePath = refreshStatePath(cachePath);
   const prevState = loadRefreshStateWithFallback(quotaCacheReadCandidates());
   const activityRefresh = shouldTriggerActivityRefresh(cache, payload, prevState, now);
-  const nextState = mergeStatuslineRefreshState(prevState, payload, activityRefresh, now);
-  if (!statePath || !fs.existsSync(statePath) || !statuslineRefreshStateEqual(prevState, nextState)) {
+  if (!statePath || !fs.existsSync(statePath) || !statuslineRefreshStateUnchanged(prevState, payload, activityRefresh)) {
+    const nextState = mergeStatuslineRefreshState(prevState, payload, activityRefresh, now);
     saveStatuslineRefreshState(statePath, nextState);
   }
 
@@ -943,7 +1059,8 @@ function usageRefreshDue(
     return false;
   }
   const agentState = normalizeAgentState(payload?.agent_state);
-  const prevAgentState = prevState?.agentState ?? "";
+  const prevSession = resolvePrevSessionState(prevState, safeString(payload?.conversation_id));
+  const prevAgentState = prevSession.agentState;
   const isActive = (value: string) => value !== "" && value !== "idle";
   const active = isActive(agentState) || isActive(prevAgentState);
   const cacheTime = Date.parse(cache?.timestamp ?? "");
@@ -1200,10 +1317,23 @@ function loadStatuslineRefreshState(statePath: string): StatuslineRefreshState |
   try {
     const raw = fs.readFileSync(statePath, "utf8");
     const parsed = JSON.parse(raw) as Partial<StatuslineRefreshState>;
+    const sessions: Record<string, SessionRefreshState> = {};
+    if (parsed.sessions && typeof parsed.sessions === "object" && !Array.isArray(parsed.sessions)) {
+      for (const [id, value] of Object.entries(parsed.sessions)) {
+        if (!id || !value || typeof value !== "object" || Array.isArray(value)) continue;
+        const rec = value as Partial<SessionRefreshState>;
+        sessions[id] = {
+          agentState: typeof rec.agentState === "string" ? rec.agentState : "",
+          ...(typeof rec.lastActivityAt === "string" ? { lastActivityAt: rec.lastActivityAt } : {}),
+          ...(typeof rec.updatedAt === "string" ? { updatedAt: rec.updatedAt } : {})
+        };
+      }
+    }
     return {
       conversationId: typeof parsed.conversationId === "string" ? parsed.conversationId : "",
       agentState: typeof parsed.agentState === "string" ? parsed.agentState : "",
-      lastActivityAt: typeof parsed.lastActivityAt === "string" ? parsed.lastActivityAt : undefined
+      lastActivityAt: typeof parsed.lastActivityAt === "string" ? parsed.lastActivityAt : undefined,
+      ...(Object.keys(sessions).length > 0 ? { sessions } : {})
     };
   } catch {
     return null;
@@ -1223,12 +1353,29 @@ function saveStatuslineRefreshState(statePath: string, state: StatuslineRefreshS
   }
 }
 
+function pruneTrackedSessions(sessions: Record<string, SessionRefreshState>): Record<string, SessionRefreshState> {
+  const entries = Object.entries(sessions);
+  if (entries.length <= maxTrackedSessions) {
+    return sessions;
+  }
+  entries.sort((a, b) => (Date.parse(b[1].updatedAt ?? "") || 0) - (Date.parse(a[1].updatedAt ?? "") || 0));
+  return Object.fromEntries(entries.slice(0, maxTrackedSessions));
+}
+
 function mergeStatuslineRefreshState(
   prevState: StatuslineRefreshState | null,
   payload: Payload | null,
   activityRefresh: boolean,
   now: Date
 ): StatuslineRefreshState {
+  const nowIso = now.toISOString();
+  const sessions: Record<string, SessionRefreshState> = prevState?.sessions ? { ...prevState.sessions } : {};
+  if (prevState?.conversationId && !Object.prototype.hasOwnProperty.call(sessions, prevState.conversationId)) {
+    sessions[prevState.conversationId] = {
+      agentState: prevState.agentState,
+      ...(prevState.lastActivityAt ? { lastActivityAt: prevState.lastActivityAt } : {})
+    };
+  }
   const next: StatuslineRefreshState = {
     conversationId: prevState?.conversationId ?? "",
     agentState: prevState?.agentState ?? "",
@@ -1239,7 +1386,23 @@ function mergeStatuslineRefreshState(
     next.agentState = normalizeAgentState(payload.agent_state);
   }
   if (activityRefresh) {
-    next.lastActivityAt = now.toISOString();
+    next.lastActivityAt = nowIso;
+  }
+  if (next.conversationId !== "") {
+    const prevEntry = sessions[next.conversationId];
+    sessions[next.conversationId] = {
+      agentState: next.agentState,
+      ...(activityRefresh
+        ? { lastActivityAt: nowIso }
+        : prevEntry?.lastActivityAt
+          ? { lastActivityAt: prevEntry.lastActivityAt }
+          : {}),
+      updatedAt: nowIso
+    };
+  }
+  const pruned = pruneTrackedSessions(sessions);
+  if (Object.keys(pruned).length > 0) {
+    next.sessions = pruned;
   }
   return next;
 }
@@ -1256,9 +1419,9 @@ function shouldTriggerActivityRefresh(
 
   const conversationId = safeString(payload.conversation_id);
   const agentState = normalizeAgentState(payload.agent_state);
-  const prevConversationId = prevState?.conversationId ?? "";
-  const prevAgentState = prevState?.agentState ?? "";
-  const conversationChanged = conversationId !== "" && conversationId !== prevConversationId;
+  const prevSession = resolvePrevSessionState(prevState, conversationId);
+  const prevAgentState = prevSession.agentState;
+  const conversationChanged = conversationId !== "" && !prevSession.known;
   const becameActive = agentState !== "" && agentState !== "idle" && agentState !== prevAgentState;
   const settledAfterActive = agentState === "idle" && prevAgentState !== "" && prevAgentState !== "idle";
 
@@ -1274,8 +1437,9 @@ function shouldTriggerActivityRefresh(
     return false;
   }
 
-  if (prevState?.lastActivityAt) {
-    const last = new Date(prevState.lastActivityAt);
+  const lastActivity = prevSession.lastActivityAt ?? prevState?.lastActivityAt;
+  if (lastActivity) {
+    const last = new Date(lastActivity);
     if (!Number.isNaN(last.getTime()) && now.getTime() - last.getTime() < 5 * 1000) {
       return false;
     }
