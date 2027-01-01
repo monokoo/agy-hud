@@ -30,6 +30,8 @@ export interface Payload {
     id?: string;
     display_name?: string;
     effort?: string;
+    // Antigravity CLI 1.6.5+: tightest enabled quota bucket key governing this model.
+    quota_bucket?: string;
   };
   context_window?: {
     total_input_tokens?: number;
@@ -103,7 +105,8 @@ export interface RenderOptions {
 const effortLabels = new Map([["low", "Low"], ["medium", "Med"], ["high", "High"], ["xhigh", "XHigh"], ["max", "Max"]]);
 
 export function shortModelName(display: string, effort?: string): string {
-  let short = display.split("Gemini").join("");
+  let short = display.trim().replace(/^MODEL_PLACEHOLDER_([A-Za-z0-9]+)\b/i, (_, id: string) => id.toUpperCase());
+  short = short.split("Gemini").join("");
   short = short.split("Claude").join("");
   short = short.split("Thinking").join("");
   short = short.split("Orchestrator").join("Orch");
@@ -237,7 +240,7 @@ export function render(payload: Payload, opts: RenderOptions): string {
   const modelSegment = renderModelSegment(shortModelName(modelDisplay, payload.model?.effort), payload.plan_tier ?? "", config) + renderMode(payload.cycle_mode, config);
   const ctxPct = contextPercent(payload.context_window);
   const stateLabel = state(payload.agent_state ?? "");
-  const quota = quotaInfo(opts.quota, modelDisplay, payload.quota, opts.now ?? new Date());
+  const quota = quotaInfo(opts.quota, modelDisplay, payload.quota, opts.now ?? new Date(), payload.model?.quota_bucket);
   const rawTitle = opts.resolvedTitle !== undefined ? opts.resolvedTitle : payload.conversation_title;
   if (config.multiline) {
     return renderMultiline(
@@ -1319,7 +1322,13 @@ function withIcon(config: Config, icon: string, fallback: string): string {
   return config.showIcons ? icon : fallback;
 }
 
-function quotaInfo(cache: Cache | null | undefined, modelDisplay: string, officialQuota: Record<string, OfficialQuotaBucket> | undefined, now: Date): QuotaDisplay {
+function quotaInfo(
+  cache: Cache | null | undefined,
+  modelDisplay: string,
+  officialQuota: Record<string, OfficialQuotaBucket> | undefined,
+  now: Date,
+  quotaBucket?: string
+): QuotaDisplay {
   const cachedBuckets = liveCachedBuckets(cache, now);
   if (cachedBuckets !== null) {
     // Which buckets apply is the plan's call, and a payload carrying Gemini quota states it for this
@@ -1327,15 +1336,15 @@ function quotaInfo(cache: Cache | null | undefined, modelDisplay: string, offici
     // nothing about Argon, so then the cache is all there is.
     const merged = mergeQuotaBuckets(officialQuota ?? {}, cachedBuckets, now, cache?.timestamp);
     const plan = officialQuota && geminiPlanKeys.some(key => Object.prototype.hasOwnProperty.call(officialQuota, key)) ? officialQuota : merged;
-    const mergedInfo = officialQuotaInfo(merged, modelDisplay, plan);
+    const mergedInfo = officialQuotaInfo(merged, modelDisplay, plan, quotaBucket);
     if (mergedInfo !== null) {
       return mergedInfo;
     }
   }
   const cacheInfo = cacheQuotaInfo(cache, modelDisplay);
-  const official = officialQuotaInfo(officialQuota, modelDisplay);
+  const official = officialQuotaInfo(officialQuota, modelDisplay, officialQuota, quotaBucket);
   if (official !== null) {
-    const blocksLegacy5h = officialQuota && officialQuotaKeys(modelDisplay, officialQuota).some(({ key, label }) =>
+    const blocksLegacy5h = officialQuota && officialQuotaKeys(modelDisplay, officialQuota, quotaBucket).some(({ key, label }) =>
       label === "5h" && officialQuota[key]?.disabled === true);
     if (official.selected && cacheInfo?.selected && !blocksLegacy5h && cacheIsFresh(cache, now)) {
       return mergeFreshCacheQuota(official, cacheInfo);
@@ -1379,12 +1388,17 @@ function liveCachedBuckets(cache: Cache | null | undefined, now: Date): Record<s
     }
     const remaining = bucket.remaining_fraction;
     const amount = bucket.remaining_amount;
-    const reset = typeof bucket.reset_time === "string" ? Date.parse(bucket.reset_time) : Number.NaN;
+    const resetRaw = bucket.reset_time;
+    const resetOmitted = resetRaw === undefined || resetRaw === "";
+    const reset = resetOmitted ? 0 : (typeof resetRaw === "string" ? Date.parse(resetRaw) : Number.NaN);
     const fractionValid = typeof remaining === "number" && Number.isFinite(remaining) && remaining >= 0 && remaining <= 1;
     if ((!fractionValid && !validQuotaAmount(amount)) || !Number.isFinite(reset)) {
       continue;
     }
-    const reading = { ...(fractionValid ? { remaining_fraction: remaining } : { remaining_amount: amount }), reset_time: bucket.reset_time };
+    const reading: OfficialQuotaBucket = {
+      ...(fractionValid ? { remaining_fraction: remaining } : { remaining_amount: amount }),
+      ...(resetOmitted ? {} : { reset_time: resetRaw })
+    };
     if (isUnsetResetTime(reset)) {
       if (remaining === 1 || (!fractionValid && cacheIsFresh(cache, now))) {
         live[key] = reading;
@@ -1507,12 +1521,13 @@ function cacheIsFresh(cache: Cache | null | undefined, now: Date): boolean {
 function officialQuotaInfo(
   officialQuota: Record<string, OfficialQuotaBucket> | undefined,
   modelDisplay: string,
-  plan: Record<string, OfficialQuotaBucket> | undefined = officialQuota
+  plan: Record<string, OfficialQuotaBucket> | undefined = officialQuota,
+  quotaBucket?: string
 ): QuotaDisplay | null {
   if (!officialQuota) {
     return null;
   }
-  const keys = officialQuotaKeys(modelDisplay, plan ?? officialQuota);
+  const keys = officialQuotaKeys(modelDisplay, plan ?? officialQuota, quotaBucket);
   const buckets: QuotaWindowDisplay[] = [];
   let sawKnownBucket = false;
   for (const { key, label } of keys) {
@@ -1585,7 +1600,36 @@ const argonWeeklyKey = "gemini-argon-wtu-weekly";
 // The buckets whose presence tells which of the two a plan is.
 const geminiPlanKeys = ["gemini-5h", "gemini-weekly", argonWeeklyKey];
 
-function officialQuotaKeys(modelDisplay: string, quota: Record<string, OfficialQuotaBucket>): Array<{ key: string; label: string }> {
+function quotaKeysFromBucket(quotaBucket: string): Array<{ key: string; label: string }> {
+  const fiveHour = quotaBucket.match(/^(.+)([-_])5h$/i);
+  if (fiveHour) {
+    return [
+      { key: quotaBucket, label: "5h" },
+      { key: `${fiveHour[1]}${fiveHour[2]}weekly`, label: "W" }
+    ];
+  }
+  const weekly = quotaBucket.match(/^(.+)([-_])weekly$/i);
+  if (weekly) {
+    return [
+      { key: `${weekly[1]}${weekly[2]}5h`, label: "5h" },
+      { key: quotaBucket, label: "W" }
+    ];
+  }
+  if (/(?:^|[-_])7d$/i.test(quotaBucket)) {
+    return [{ key: quotaBucket, label: "W" }];
+  }
+  return [{ key: quotaBucket, label: "" }];
+}
+
+function officialQuotaKeys(
+  modelDisplay: string,
+  quota: Record<string, OfficialQuotaBucket>,
+  quotaBucket?: string
+): Array<{ key: string; label: string }> {
+  const explicit = typeof quotaBucket === "string" ? quotaBucket.trim() : "";
+  if (explicit !== "") {
+    return quotaKeysFromBucket(explicit);
+  }
   const normalized = modelDisplay.toLowerCase();
   if (normalized.includes("claude") || normalized.includes("gpt") || normalized.includes("oss")) {
     return [{ key: "3p-5h", label: "5h" }, { key: "3p-weekly", label: "W" }];

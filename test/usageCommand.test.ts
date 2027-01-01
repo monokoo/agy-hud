@@ -83,6 +83,42 @@ test("parses CLI 1.5.15 /usage output including epoch-0 reset_time on untouched 
   });
 });
 
+// Antigravity CLI 1.6.7 omits `reset_time` entirely on untouched (remaining_fraction: 1) buckets.
+test("parses CLI 1.6.7 /usage output when untouched buckets omit reset_time", () => {
+  const stdout = JSON.stringify({
+    conversation_id: "", status: "SUCCESS", response: "", duration_seconds: 0, num_turns: 0,
+    usage: { input_tokens: 0, output_tokens: 0, total_tokens: 0 },
+    command: {
+      name: "usage",
+      data: {
+        groups: [
+          {
+            name: "Gemini Models",
+            buckets: [
+              { id: "gemini-weekly", window: "weekly", remaining_fraction: 1 },
+              { id: "gemini-5h", window: "5h", remaining_fraction: 1, reset_time: "" }
+            ]
+          },
+          {
+            name: "Claude and GPT models",
+            buckets: [
+              { id: "3p-weekly", window: "weekly", remaining_fraction: 1 },
+              { id: "3p-5h", window: "5h", remaining_fraction: 1 },
+              { id: "consumed-no-reset", window: "5h", remaining_fraction: 0.5 }
+            ]
+          }
+        ]
+      }
+    }
+  });
+  assert.deepEqual(parseUsageOutput(stdout), {
+    "gemini-weekly": { remaining_fraction: 1 },
+    "gemini-5h": { remaining_fraction: 1 },
+    "3p-weekly": { remaining_fraction: 1 },
+    "3p-5h": { remaining_fraction: 1 }
+  });
+});
+
 test("skips malformed buckets and rejects output with none left", () => {
   const parsed = parseUsageOutput(usageJson([
     { id: "gemini-5h", remaining_fraction: 1.5, reset_time: "2026-09-25T14:51:03Z" },

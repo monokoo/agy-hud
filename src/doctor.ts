@@ -51,6 +51,8 @@ export interface DoctorReport {
   statuslineCommand: string | null;
   statuslineEnabled: boolean;
   statuslineWired: boolean;
+  statuslinePadding: number | null;
+  statuslineStackWithDefault: boolean;
   configPath: string | null;
   suggestedConfigPath: string;
   userConfigPath: string;
@@ -91,6 +93,8 @@ export function collectDoctorReport(deps: DoctorDeps): DoctorReport {
     statuslineCommand: statusline.command,
     statuslineEnabled: statusline.enabled,
     statuslineWired: statusline.wired,
+    statuslinePadding: statusline.padding,
+    statuslineStackWithDefault: statusline.stackWithDefault,
     configPath: config.path,
     suggestedConfigPath: suggested,
     userConfigPath: homeConfigPath(deps),
@@ -231,29 +235,38 @@ function commandPointsAtAgyHud(command: string, platform: string): boolean {
   return (platform === "win32" ? command.toLowerCase() : command).includes("agy-hud");
 }
 
-function readStatusline(deps: DoctorDeps): { command: string | null; enabled: boolean; wired: boolean } {
+function readStatusline(deps: DoctorDeps): {
+  command: string | null;
+  enabled: boolean;
+  wired: boolean;
+  padding: number | null;
+  stackWithDefault: boolean;
+} {
+  const empty = { command: null, enabled: true, wired: false, padding: null, stackWithDefault: false };
   const sep = separator(deps.platform);
   const raw = deps.readFile([deps.homedir, ".gemini", "antigravity-cli", "settings.json"].join(sep));
   if (raw === null) {
-    return { command: null, enabled: true, wired: false };
+    return empty;
   }
   let parsed: unknown;
   try {
     parsed = JSON.parse(stripBom(raw));
   } catch {
-    return { command: null, enabled: true, wired: false };
+    return empty;
   }
   const statusLine = (parsed as { statusLine?: unknown } | null)?.statusLine;
   if (statusLine === null || typeof statusLine !== "object" || Array.isArray(statusLine)) {
-    return { command: null, enabled: true, wired: false };
+    return empty;
   }
-  const entry = statusLine as { command?: unknown; enabled?: unknown };
+  const entry = statusLine as { command?: unknown; enabled?: unknown; padding?: unknown; stack_with_default?: unknown };
   const enabled = entry.enabled !== false;
+  const padding = typeof entry.padding === "number" && Number.isInteger(entry.padding) && entry.padding >= 0 ? entry.padding : null;
+  const stackWithDefault = entry.stack_with_default === true;
   const command = typeof entry.command === "string" && entry.command !== "" ? entry.command : null;
   if (command === null) {
-    return { command: null, enabled, wired: false };
+    return { command: null, enabled, wired: false, padding, stackWithDefault };
   }
-  return { command, enabled, wired: enabled && commandPointsAtAgyHud(command, deps.platform) };
+  return { command, enabled, wired: enabled && commandPointsAtAgyHud(command, deps.platform), padding, stackWithDefault };
 }
 
 function scanNerdFont(deps: DoctorDeps): ["found" | "not-found" | "unknown", string[]] {
@@ -457,7 +470,14 @@ function statuslineLines(report: DoctorReport, short: (filePath: string) => stri
       }
       return [`${displayed}   not pointing at agy-hud (disabled)`];
     }
-    return [`${displayed}${report.statuslineWired ? "" : "   not pointing at agy-hud"}`];
+    const out = [`${displayed}${report.statuslineWired ? "" : "   not pointing at agy-hud"}`];
+    if (report.statuslinePadding !== null && report.statuslinePadding > 0) {
+      out.push(`padding: ${report.statuslinePadding}`);
+    }
+    if (report.statuslineStackWithDefault && report.statuslineWired) {
+      out.push("stack_with_default is true (stacks default status line above agy-hud)");
+    }
+    return out;
   }
   const state = report.statuslineEnabled ? "not configured" : "disabled in settings";
   return [`${state} — run ${statuslineSetupCommand(report, "<plugin-root>", sep)} in the CLI`];

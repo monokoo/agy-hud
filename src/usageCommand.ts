@@ -75,11 +75,19 @@ export function parseUsageOutput(stdout: string): Record<string, CachedQuotaBuck
         quota[id] = { disabled: true };
         continue;
       }
-      if (typeof reset !== "string" || !Number.isFinite(Date.parse(reset))) continue;
+      // Antigravity CLI 1.6.7+ omits reset_time on untouched (remaining_fraction === 1) buckets.
+      const resetOmitted = reset === undefined || reset === "";
+      if (!resetOmitted && (typeof reset !== "string" || !Number.isFinite(Date.parse(reset)))) continue;
       if (typeof fraction === "number" && Number.isFinite(fraction) && fraction >= 0 && fraction <= 1) {
-        quota[id] = { remaining_fraction: fraction, reset_time: reset };
-      } else if (validQuotaAmount(amount)) {
-        quota[id] = { remaining_amount: amount, reset_time: reset };
+        if (resetOmitted) {
+          if (fraction === 1) {
+            quota[id] = { remaining_fraction: 1 };
+          }
+        } else {
+          quota[id] = { remaining_fraction: fraction, reset_time: reset as string };
+        }
+      } else if (!resetOmitted && validQuotaAmount(amount)) {
+        quota[id] = { remaining_amount: amount, reset_time: reset as string };
       }
     }
   }

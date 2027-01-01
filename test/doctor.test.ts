@@ -92,6 +92,34 @@ test("keeps statuslineWired true when statusLine.enabled is explicitly true", ()
   assert.equal(report.statuslineWired, true);
 });
 
+test("reports statusLine.padding and warns on stack_with_default when agy-hud is wired", () => {
+  const settings = "/home/u/.gemini/antigravity-cli/settings.json";
+  const command = "/home/u/.gemini/config/plugins/agy-hud/hooks/status-line.sh";
+  const report = collectDoctorReport(deps({
+    readFile: p => (p === settings
+      ? JSON.stringify({ statusLine: { command, padding: 2, stack_with_default: true } })
+      : null)
+  }));
+  assert.equal(report.statuslinePadding, 2);
+  assert.equal(report.statuslineStackWithDefault, true);
+  const text = formatDoctorReport(report);
+  assert.match(text, /padding:\s+2/);
+  assert.match(text, /stack_with_default is true/);
+  for (const line of text.split("\n")) {
+    assert.ok(line.length <= 100, `line too long (${line.length}): ${line}`);
+  }
+
+  // Default / absent values keep output concise without extra padding or stack lines.
+  const defaults = collectDoctorReport(deps({
+    readFile: p => (p === settings ? JSON.stringify({ statusLine: { command, padding: 0 } }) : null)
+  }));
+  assert.equal(defaults.statuslinePadding, 0);
+  assert.equal(defaults.statuslineStackWithDefault, false);
+  const defaultText = formatDoctorReport(defaults);
+  assert.doesNotMatch(defaultText, /padding:/);
+  assert.doesNotMatch(defaultText, /stack_with_default/);
+});
+
 test("treats a disabled non-agy-hud statusline as not wired and disabled", () => {
   const settings = "/home/u/.gemini/antigravity-cli/settings.json";
   const report = collectDoctorReport(deps({

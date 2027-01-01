@@ -1394,3 +1394,96 @@ test("malformed non-string cache timestamp never crashes rendering, and negative
     assert.doesNotMatch(out, /Reset|↻|\d\d:\d\d/);
   }
 });
+
+test("untouched usage-cache buckets omitting reset_time (CLI 1.6.7+) render and honor reset guards", () => {
+  const payload = fixturePayload();
+  payload.terminal_width = 160;
+  payload.model = { display_name: "Claude Opus 5.5 (High)" };
+  payload.quota = undefined;
+  const config = { ...defaultConfig(), color: false };
+  const cache: Cache = {
+    timestamp: "2027-01-01T15:28:33Z",
+    source: "usage",
+    models: {},
+    quota: {
+      "3p-5h": { remaining_fraction: 1 },
+      "3p-weekly": { remaining_fraction: 1 }
+    }
+  };
+  const line = strip(render(payload, { config, quota: cache, gitBranch: "main", now: new Date("2027-01-01T15:29:00Z") })).split("\n")[1];
+  assert.match(line, /Usage \S+ 100% \|  \S+ 100%/);
+  assert.doesNotMatch(line, /↻/);
+
+  // Consumed cached bucket without reset_time is dropped.
+  const consumedNoReset = bucketRender(undefined, { "gemini-5h": { remaining_fraction: 0.4 } }, "2027-01-01T15:29:00Z", "2027-01-01T15:28:33Z");
+  assert.doesNotMatch(consumedNoReset, /Usage/);
+
+  // Ended payload window is replaced only when the untouched cache was sampled after reset.
+  const afterReset = bucketRender(
+    { "gemini-5h": { remaining_fraction: 0.2, reset_time: "2026-06-15T03:00:00Z" } },
+    { "gemini-5h": { remaining_fraction: 1 } },
+    "2026-06-15T03:30:00Z",
+    "2026-06-15T03:20:00Z"
+  );
+  assert.match(afterReset, /Usage \S+ 100% left$/);
+
+  const staleBeforeReset = bucketRender(
+    { "gemini-5h": { remaining_fraction: 0.2, reset_time: "2026-06-15T03:00:00Z" } },
+    { "gemini-5h": { remaining_fraction: 1 } },
+    "2026-06-15T03:30:00Z",
+    "2026-06-14T21:00:00Z"
+  );
+  assert.match(staleBeforeReset, /Usage \S+ 20% left/);
+});
+
+test("model.quota_bucket (CLI 1.6.5+) selects the official bucket and sibling window without name heuristics", () => {
+  const config = { ...defaultConfig(), color: false };
+
+  // Future/custom bucket prefix paired into dual windows when quota_bucket points at either window.
+  for (const bucketKey of ["partner-5h", "partner-weekly"]) {
+    const payload: Payload = {
+      ...fixturePayload(),
+      terminal_width: 180,
+      model: { display_name: "Acme Model X", quota_bucket: bucketKey },
+      quota: {
+        "gemini-5h": { remaining_fraction: 0.9 },
+        "gemini-weekly": { remaining_fraction: 0.95 },
+        "partner-5h": { remaining_fraction: 0.32 },
+        "partner-weekly": { remaining_fraction: 0.74 }
+      }
+    };
+    const usage = render(payload, { config }).split("\n")[1];
+    assert.match(usage, /32%.*74%/, bucketKey);
+    assert.doesNotMatch(usage, /90%|95%/, bucketKey);
+  }
+
+  // Single non-5h/weekly bucket renders directly without falling back to Gemini buckets.
+  const singlePayload: Payload = {
+    ...fixturePayload(),
+    terminal_width: 160,
+    model: { display_name: "Enterprise Model", quota_bucket: "enterprise-daily" },
+    quota: {
+      "gemini-5h": { remaining_fraction: 0.9 },
+      "enterprise-daily": { remaining_fraction: 0.45 }
+    }
+  };
+  const singleUsage = render(singlePayload, { config }).split("\n")[1];
+  assert.match(singleUsage, /Usage \S+ 45% left/);
+  assert.doesNotMatch(singleUsage, /90%/);
+
+  // Explicit quota_bucket that is absent from quota does not fabricate Gemini quota.
+  const missingPayload: Payload = {
+    ...fixturePayload(),
+    terminal_width: 160,
+    model: { display_name: "Gemini 4 Neon", quota_bucket: "future-tier-weekly" },
+    quota: { "gemini-5h": { remaining_fraction: 0.9 } }
+  };
+  const missingOut = render(missingPayload, { config });
+  assert.doesNotMatch(missingOut, /Usage/);
+});
+
+test("shortModelName strips MODEL_PLACEHOLDER_ prefix for main model display", () => {
+  assert.equal(shortModelName("MODEL_PLACEHOLDER_M532"), "M532");
+  assert.equal(shortModelName("MODEL_PLACEHOLDER_M532", "high"), "M532 High");
+  assert.equal(shortModelName("MODEL_PLACEHOLDER_m532 (Medium)"), "M532 Med");
+});

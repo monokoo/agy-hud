@@ -774,10 +774,17 @@ function parseUsageOutput(stdout) {
         quota[id] = { disabled: true };
         continue;
       }
-      if (typeof reset !== "string" || !Number.isFinite(Date.parse(reset))) continue;
+      const resetOmitted = reset === void 0 || reset === "";
+      if (!resetOmitted && (typeof reset !== "string" || !Number.isFinite(Date.parse(reset)))) continue;
       if (typeof fraction === "number" && Number.isFinite(fraction) && fraction >= 0 && fraction <= 1) {
-        quota[id] = { remaining_fraction: fraction, reset_time: reset };
-      } else if (validQuotaAmount(amount)) {
+        if (resetOmitted) {
+          if (fraction === 1) {
+            quota[id] = { remaining_fraction: 1 };
+          }
+        } else {
+          quota[id] = { remaining_fraction: fraction, reset_time: reset };
+        }
+      } else if (!resetOmitted && validQuotaAmount(amount)) {
         quota[id] = { remaining_amount: amount, reset_time: reset };
       }
     }
@@ -2763,7 +2770,8 @@ var colorMuted = "\x1B[90m";
 var colorTitleHighlight = "\x1B[1;97m";
 var effortLabels = /* @__PURE__ */ new Map([["low", "Low"], ["medium", "Med"], ["high", "High"], ["xhigh", "XHigh"], ["max", "Max"]]);
 function shortModelName(display, effort) {
-  let short = display.split("Gemini").join("");
+  let short = display.trim().replace(/^MODEL_PLACEHOLDER_([A-Za-z0-9]+)\b/i, (_, id) => id.toUpperCase());
+  short = short.split("Gemini").join("");
   short = short.split("Claude").join("");
   short = short.split("Thinking").join("");
   short = short.split("Orchestrator").join("Orch");
@@ -2870,7 +2878,7 @@ function render(payload, opts) {
   const modelSegment = renderModelSegment(shortModelName(modelDisplay, payload.model?.effort), payload.plan_tier ?? "", config) + renderMode(payload.cycle_mode, config);
   const ctxPct = contextPercent(payload.context_window);
   const stateLabel = state(payload.agent_state ?? "");
-  const quota = quotaInfo(opts.quota, modelDisplay, payload.quota, opts.now ?? /* @__PURE__ */ new Date());
+  const quota = quotaInfo(opts.quota, modelDisplay, payload.quota, opts.now ?? /* @__PURE__ */ new Date(), payload.model?.quota_bucket);
   const rawTitle = opts.resolvedTitle !== void 0 ? opts.resolvedTitle : payload.conversation_title;
   if (config.multiline) {
     return renderMultiline(
@@ -3747,20 +3755,20 @@ function inlineResetSuffix(config, reset) {
 function withIcon(config, icon, fallback) {
   return config.showIcons ? icon : fallback;
 }
-function quotaInfo(cache, modelDisplay, officialQuota, now) {
+function quotaInfo(cache, modelDisplay, officialQuota, now, quotaBucket) {
   const cachedBuckets = liveCachedBuckets(cache, now);
   if (cachedBuckets !== null) {
     const merged = mergeQuotaBuckets(officialQuota ?? {}, cachedBuckets, now, cache?.timestamp);
     const plan = officialQuota && geminiPlanKeys.some((key) => Object.prototype.hasOwnProperty.call(officialQuota, key)) ? officialQuota : merged;
-    const mergedInfo = officialQuotaInfo(merged, modelDisplay, plan);
+    const mergedInfo = officialQuotaInfo(merged, modelDisplay, plan, quotaBucket);
     if (mergedInfo !== null) {
       return mergedInfo;
     }
   }
   const cacheInfo = cacheQuotaInfo(cache, modelDisplay);
-  const official = officialQuotaInfo(officialQuota, modelDisplay);
+  const official = officialQuotaInfo(officialQuota, modelDisplay, officialQuota, quotaBucket);
   if (official !== null) {
-    const blocksLegacy5h = officialQuota && officialQuotaKeys(modelDisplay, officialQuota).some(({ key, label }) => label === "5h" && officialQuota[key]?.disabled === true);
+    const blocksLegacy5h = officialQuota && officialQuotaKeys(modelDisplay, officialQuota, quotaBucket).some(({ key, label }) => label === "5h" && officialQuota[key]?.disabled === true);
     if (official.selected && cacheInfo?.selected && !blocksLegacy5h && cacheIsFresh(cache, now)) {
       return mergeFreshCacheQuota(official, cacheInfo);
     }
@@ -3794,12 +3802,17 @@ function liveCachedBuckets(cache, now) {
     }
     const remaining = bucket.remaining_fraction;
     const amount = bucket.remaining_amount;
-    const reset = typeof bucket.reset_time === "string" ? Date.parse(bucket.reset_time) : Number.NaN;
+    const resetRaw = bucket.reset_time;
+    const resetOmitted = resetRaw === void 0 || resetRaw === "";
+    const reset = resetOmitted ? 0 : typeof resetRaw === "string" ? Date.parse(resetRaw) : Number.NaN;
     const fractionValid = typeof remaining === "number" && Number.isFinite(remaining) && remaining >= 0 && remaining <= 1;
     if (!fractionValid && !validQuotaAmount(amount) || !Number.isFinite(reset)) {
       continue;
     }
-    const reading = { ...fractionValid ? { remaining_fraction: remaining } : { remaining_amount: amount }, reset_time: bucket.reset_time };
+    const reading = {
+      ...fractionValid ? { remaining_fraction: remaining } : { remaining_amount: amount },
+      ...resetOmitted ? {} : { reset_time: resetRaw }
+    };
     if (isUnsetResetTime(reset)) {
       if (remaining === 1 || !fractionValid && cacheIsFresh(cache, now)) {
         live[key] = reading;
@@ -3882,11 +3895,11 @@ function cacheIsFresh(cache, now) {
   }
   return now.getTime() - cacheTime.getTime() <= 5 * 60 * 1e3;
 }
-function officialQuotaInfo(officialQuota, modelDisplay, plan = officialQuota) {
+function officialQuotaInfo(officialQuota, modelDisplay, plan = officialQuota, quotaBucket) {
   if (!officialQuota) {
     return null;
   }
-  const keys = officialQuotaKeys(modelDisplay, plan ?? officialQuota);
+  const keys = officialQuotaKeys(modelDisplay, plan ?? officialQuota, quotaBucket);
   const buckets = [];
   let sawKnownBucket = false;
   for (const { key, label } of keys) {
@@ -3948,7 +3961,31 @@ function noQuota() {
 }
 var argonWeeklyKey = "gemini-argon-wtu-weekly";
 var geminiPlanKeys = ["gemini-5h", "gemini-weekly", argonWeeklyKey];
-function officialQuotaKeys(modelDisplay, quota) {
+function quotaKeysFromBucket(quotaBucket) {
+  const fiveHour = quotaBucket.match(/^(.+)([-_])5h$/i);
+  if (fiveHour) {
+    return [
+      { key: quotaBucket, label: "5h" },
+      { key: `${fiveHour[1]}${fiveHour[2]}weekly`, label: "W" }
+    ];
+  }
+  const weekly = quotaBucket.match(/^(.+)([-_])weekly$/i);
+  if (weekly) {
+    return [
+      { key: `${weekly[1]}${weekly[2]}5h`, label: "5h" },
+      { key: quotaBucket, label: "W" }
+    ];
+  }
+  if (/(?:^|[-_])7d$/i.test(quotaBucket)) {
+    return [{ key: quotaBucket, label: "W" }];
+  }
+  return [{ key: quotaBucket, label: "" }];
+}
+function officialQuotaKeys(modelDisplay, quota, quotaBucket) {
+  const explicit = typeof quotaBucket === "string" ? quotaBucket.trim() : "";
+  if (explicit !== "") {
+    return quotaKeysFromBucket(explicit);
+  }
   const normalized = modelDisplay.toLowerCase();
   if (normalized.includes("claude") || normalized.includes("gpt") || normalized.includes("oss")) {
     return [{ key: "3p-5h", label: "5h" }, { key: "3p-weekly", label: "W" }];
@@ -4678,6 +4715,8 @@ function collectDoctorReport(deps) {
     statuslineCommand: statusline.command,
     statuslineEnabled: statusline.enabled,
     statuslineWired: statusline.wired,
+    statuslinePadding: statusline.padding,
+    statuslineStackWithDefault: statusline.stackWithDefault,
     configPath: config.path,
     suggestedConfigPath: suggested,
     userConfigPath: homeConfigPath(deps),
@@ -4793,28 +4832,31 @@ function commandPointsAtAgyHud(command, platform) {
   return (platform === "win32" ? command.toLowerCase() : command).includes("agy-hud");
 }
 function readStatusline(deps) {
+  const empty = { command: null, enabled: true, wired: false, padding: null, stackWithDefault: false };
   const sep = separator(deps.platform);
   const raw = deps.readFile([deps.homedir, ".gemini", "antigravity-cli", "settings.json"].join(sep));
   if (raw === null) {
-    return { command: null, enabled: true, wired: false };
+    return empty;
   }
   let parsed;
   try {
     parsed = JSON.parse(stripBom(raw));
   } catch {
-    return { command: null, enabled: true, wired: false };
+    return empty;
   }
   const statusLine = parsed?.statusLine;
   if (statusLine === null || typeof statusLine !== "object" || Array.isArray(statusLine)) {
-    return { command: null, enabled: true, wired: false };
+    return empty;
   }
   const entry = statusLine;
   const enabled = entry.enabled !== false;
+  const padding = typeof entry.padding === "number" && Number.isInteger(entry.padding) && entry.padding >= 0 ? entry.padding : null;
+  const stackWithDefault = entry.stack_with_default === true;
   const command = typeof entry.command === "string" && entry.command !== "" ? entry.command : null;
   if (command === null) {
-    return { command: null, enabled, wired: false };
+    return { command: null, enabled, wired: false, padding, stackWithDefault };
   }
-  return { command, enabled, wired: enabled && commandPointsAtAgyHud(command, deps.platform) };
+  return { command, enabled, wired: enabled && commandPointsAtAgyHud(command, deps.platform), padding, stackWithDefault };
 }
 function scanNerdFont(deps) {
   if (deps.platform === "linux") {
@@ -4978,7 +5020,14 @@ function statuslineLines(report, short, sep) {
       }
       return [`${displayed}   not pointing at agy-hud (disabled)`];
     }
-    return [`${displayed}${report.statuslineWired ? "" : "   not pointing at agy-hud"}`];
+    const out = [`${displayed}${report.statuslineWired ? "" : "   not pointing at agy-hud"}`];
+    if (report.statuslinePadding !== null && report.statuslinePadding > 0) {
+      out.push(`padding: ${report.statuslinePadding}`);
+    }
+    if (report.statuslineStackWithDefault && report.statuslineWired) {
+      out.push("stack_with_default is true (stacks default status line above agy-hud)");
+    }
+    return out;
   }
   const state2 = report.statuslineEnabled ? "not configured" : "disabled in settings";
   return [`${state2} \u2014 run ${statuslineSetupCommand(report, "<plugin-root>", sep)} in the CLI`];
